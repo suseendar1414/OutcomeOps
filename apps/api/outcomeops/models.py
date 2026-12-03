@@ -67,3 +67,25 @@ class Approval(Base):
     approved_by: Mapped[str | None]
     approved_at: Mapped[datetime | None]
     reason: Mapped[str | None]
+
+
+class Decision(Base):
+    """One decision proposed by an agent. Its type, policy and approver live in the graph."""
+
+    __tablename__ = "decisions"
+    __table_args__ = (
+        CheckConstraint("status IN ('pending', 'approved', 'rejected')", name="decisions_status"),
+        CheckConstraint("confidence BETWEEN 0 AND 1", name="decisions_confidence"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    type_id: Mapped[str]
+    agent_id: Mapped[str]
+    summary: Mapped[str]
+    confidence: Mapped[float]
+    evidence: Mapped[list] = mapped_column(JSONB)  # EvidenceType ids the agent attached
+    status: Mapped[str]
+    proposed_at: Mapped[datetime]
+    decided_by: Mapped[str | None]
+    decided_at: Mapped[datetime | None]
+    reason: Mapped[str | None]

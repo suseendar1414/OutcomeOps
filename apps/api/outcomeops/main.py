@@ -6,17 +6,19 @@ from typing import Annotated, Literal
 
 from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
-from sqlalchemy import text
+from pydantic import BaseModel, Field
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
+from . import decisions
 from .db import engine, graph
-from .gaps import scan
+from .gaps import order, scan
 from .incidents import (
     Conflict, NotApprover, approve, open_incident, resolve, resolve_manually, tick, to_dict,
 )
-from .models import Incident
+from .models import Decision, Incident
 from .seed import init_graph
+from .seed.decisions import seed_decisions
 
 log = logging.getLogger("uvicorn.error")
 
@@ -33,6 +35,8 @@ async def _run_worker():
 @asynccontextmanager
 async def lifespan(app):
     init_graph()
+    with Session(engine) as session, session.begin():
+        seed_decisions(session, _decision_types())
     worker = asyncio.create_task(_run_worker())
     yield
     worker.cancel()
@@ -81,10 +85,21 @@ def get_graph():
         return session.execute_read(_read_graph)
 
 
+def _decision_types():
+    with graph.session() as session:
+        return session.execute_read(decisions.load_types)
+
+
 @app.get("/gaps")
 def get_gaps():
     with graph.session() as session:
-        return session.execute_read(scan)
+        result = session.execute_read(scan)
+    # Risky approvals are listed but don't count towards coverage: they are history, not
+    # structure, and a growing pile of good approvals would otherwise inflate the score.
+    with Session(engine) as session:
+        result["gaps"] += decisions.risky_approvals(session, _decision_types(), datetime.now(timezone.utc))
+    result["gaps"].sort(key=order)
+    return result
 
 
 class FailureEvent(BaseModel):
@@ -92,8 +107,26 @@ class FailureEvent(BaseModel):
     failure_mode_id: str
 
 
+class DecisionEvent(BaseModel):
+    type: Literal["decision"]
+    decision_type_id: str
+    agent_id: str
+    summary: str = Field(min_length=1, max_length=500)
+    confidence: float = Field(ge=0, le=1, allow_inf_nan=False)
+    evidence: list[str] = []
+
+
 @app.post("/events", status_code=201)
-def post_event(event: FailureEvent, response: Response):
+def post_event(event: Annotated[FailureEvent | DecisionEvent, Field(discriminator="type")], response: Response):
+    if event.type == "decision":
+        types = _decision_types()
+        with Session(engine) as session, session.begin():
+            decision = decisions.propose(
+                session, types, event.decision_type_id, event.agent_id, event.summary,
+                event.confidence, event.evidence, datetime.now(timezone.utc),
+            )
+            return decisions.to_dict(decision, types, decisions.paused_types(session))
+
     with graph.session() as session:
         answers = session.execute_read(resolve, event.failure_mode_id)
     if answers is None:
@@ -128,6 +161,11 @@ def _not_approver(request: Request, exc: NotApprover):
     return JSONResponse({"detail": str(exc)}, 403)
 
 
+@app.exception_handler(decisions.InvalidDecision)
+def _invalid_decision(request: Request, exc: decisions.InvalidDecision):
+    return JSONResponse({"detail": str(exc)}, 422)
+
+
 def _locked_incident(session, incident_id):
     incident = session.get(Incident, incident_id, with_for_update=True)
     if incident is None:
@@ -135,12 +173,12 @@ def _locked_incident(session, incident_id):
     return incident
 
 
-class ApproveBody(BaseModel):
+class ReasonBody(BaseModel):
     reason: str | None = None
 
 
 @app.post("/incidents/{incident_id}/approve")
-def approve_incident(incident_id: int, act_as: ActAs, body: ApproveBody | None = None):
+def approve_incident(incident_id: int, act_as: ActAs, body: ReasonBody | None = None):
     with Session(engine) as session, session.begin():
         incident = _locked_incident(session, incident_id)
         approve(incident, act_as, body and body.reason, datetime.now(timezone.utc))
@@ -157,3 +195,26 @@ def resolve_incident(incident_id: int, act_as: ActAs):
         incident = _locked_incident(session, incident_id)
         resolve_manually(incident, person["name"], datetime.now(timezone.utc))
         return to_dict(incident)
+
+
+@app.get("/decisions")
+def list_decisions():
+    types = _decision_types()
+    with Session(engine) as session:
+        paused = decisions.paused_types(session)
+        rows = session.scalars(select(Decision).order_by(Decision.id.desc()))
+        return [decisions.to_dict(d, types, paused) for d in rows]
+
+
+@app.post("/decisions/{decision_id}/{action}")
+def decide(decision_id: int, action: Literal["approve", "reject"], act_as: ActAs, body: ReasonBody | None = None):
+    types = _decision_types()
+    with Session(engine) as session, session.begin():
+        decision = session.get(Decision, decision_id, with_for_update=True)
+        if decision is None:
+            raise HTTPException(404, "Unknown decision")
+        verdict = {"approve": "approved", "reject": "rejected"}[action]
+        decisions.decide(
+            session, types, decision, verdict, act_as, body and body.reason, datetime.now(timezone.utc)
+        )
+        return decisions.to_dict(decision, types, decisions.paused_types(session))

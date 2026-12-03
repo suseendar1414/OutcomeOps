@@ -20,6 +20,10 @@ def _load(path):
 RULES = [_load(p) for p in sorted((Path(__file__).parent / "cypher/gaps").glob("*.cypher"))]
 
 
+def order(gap):
+    return SEVERITIES.index(gap["severity"]), gap["rule"], gap["node"]["id"]
+
+
 def scan(tx):
     checks, gaps = 0, []
     for rule in RULES:
@@ -34,6 +38,6 @@ def scan(tx):
                     "fix": rule["fix"],
                     "node": {"id": node["id"], "type": next(iter(node.labels)), "name": node["name"]},
                 })
-    gaps.sort(key=lambda g: (SEVERITIES.index(g["severity"]), g["rule"], g["node"]["id"]))
+    gaps.sort(key=order)
     coverage = round(100 * (checks - len(gaps)) / checks) if checks else None
     return {"coverage": coverage, "checks": checks, "gaps": gaps}

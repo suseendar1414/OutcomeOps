@@ -2,18 +2,21 @@
 
 docker compose -f deploy/docker-compose.yml exec api python -m outcomeops.check
 """
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
+from . import decisions
 from .db import engine, graph
 from .gaps import scan
 from .incidents import (
     DEMO_CLOCK, Conflict, NotApprover, advance, approve, open_incident, resolve, resolve_manually, to_dict,
 )
+from .models import Decision
 from .seed import DEMO_ORG, LABELS
+from .seed.decisions import seed_decisions
 
 COUNTS = {"Team": 6, "Person": 10, "Agent": 4, "Outcome": 4, "Dependency": 6, "FailureMode": 5}
 SEED_GAPS = {
@@ -73,6 +76,7 @@ with graph, graph.session() as session, session.begin_transaction() as tx:
         assert answers(tx, failure) == want, f"{failure}: got {answers(tx, failure)}"
     assert resolve(tx, "fm-nope") is None
     routed, unrouted = resolve(tx, "fm-dw"), resolve(tx, "fm-contract")
+    types = decisions.load_types(tx)
 
     # Fallbacks for a failure with no route: outcome route, then owning team, then nobody.
     assert resolve(tx, "fm-contract")["route_from"] == "owning_team"
@@ -120,6 +124,10 @@ with graph, graph.session() as session, session.begin_transaction() as tx:
 # Incidents. Made-up failure ids avoid clashing with real open incidents.
 routed["failure"]["id"], unrouted["failure"]["id"] = "check-routed", "check-unrouted"
 with Session(engine) as session:
+    # Hide real decisions and incidents inside this transaction.
+    session.execute(text("DELETE FROM decisions"))
+    session.execute(text("UPDATE incidents SET status = 'resolved'"))
+
     incident, created = open_incident(session, routed)
     assert created and (incident.status, incident.severity) == ("open", "P1")
     assert incident.sla_deadline - incident.opened_at == timedelta(minutes=120 / DEMO_CLOCK)
@@ -185,6 +193,47 @@ with Session(engine) as session:
             assert "append-only" in str(e), e
         else:
             raise AssertionError(f"timeline allowed: {change}")
+    # Decisions. Start again with only the sample ones and no active incident.
+    session.execute(text("UPDATE incidents SET status = 'resolved'"))
+    session.expire_all()
+    seed_decisions(session, types)
+    seed_decisions(session, types)  # must not add them twice
+    now = datetime.now(timezone.utc)
+    by_id = {d.id: d for d in session.query(Decision)}
+    assert sorted(by_id) == [1035, 1036, 1037, 1039, 1041, 1042]
+    assert decisions.risky_approvals(session, types, now) == []
+
+    def decide(id_, verdict, person):
+        decisions.decide(session, types, by_id[id_], verdict, person, None, now)
+
+    def proposal(type_id, agent_id, evidence):
+        return decisions.propose(session, types, type_id, agent_id, "x", 0.9, evidence, now)
+
+    assert refused(NotApprover, decide, 1042, "approved", "person-maya")
+    assert refused(Conflict, decide, 1037, "approved", "person-daniel")  # policy has no approver
+
+    # An incident on the same outcome pauses approval, not rejection, until it is resolved.
+    incident, _ = open_incident(session, routed)
+    assert [e.message for e in incident.events if e.kind == "paused"] == [
+        "Paused decision D-1041 (Data deletion)", "Paused decision D-1042 (Discount approval)",
+    ]
+    assert refused(Conflict, decide, 1042, "approved", "person-nina")
+    decide(1041, "rejected", "person-arjun")
+    resolve_manually(incident, "Tom Weber", now)
+    session.flush()
+    decide(1042, "approved", "person-nina")
+    assert refused(Conflict, decide, 1042, "rejected", "person-nina")
+    session.flush()
+
+    # 0.58 confidence and no competitor quote: allowed, but flagged for 30 days.
+    risky = decisions.risky_approvals(session, types, now)
+    assert [g["node"]["name"][:6] for g in risky] == ["D-1042"], risky
+    assert decisions.risky_approvals(session, types, now + timedelta(days=31)) == []
+
+    assert proposal("decision-rollback", "agent-sre", ["evidence-error-rate"]).id > 1042
+    assert refused(decisions.InvalidDecision, proposal, "decision-nope", "agent-sre", [])
+    assert refused(decisions.InvalidDecision, proposal, "decision-rollback", "agent-pricing", [])
+    assert refused(decisions.InvalidDecision, proposal, "decision-rollback", "agent-sre", ["evidence-win-loss"])
     session.rollback()
 
-print("seed, gap rules and incidents ok")
+print("seed, gap rules, incidents and decisions ok")

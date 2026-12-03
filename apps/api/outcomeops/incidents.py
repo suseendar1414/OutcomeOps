@@ -8,7 +8,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from .db import engine
-from .models import Approval, EscalationTimer, Incident, IncidentEvent
+from .models import Approval, Decision, EscalationTimer, Incident, IncidentEvent
 
 log = logging.getLogger("uvicorn.error")
 
@@ -108,6 +108,12 @@ def open_incident(session, answers):
         incident.approval = Approval(asked_id=playbook["approver"]["id"], asked_at=now)
         _record(incident, now, "approval_requested",
                 f"Asked {playbook['approver']['name']} to approve: {playbook['name']}")
+
+    # decisions.paused_types() does the actual pausing; this puts it on the record.
+    names = {d["id"]: d["name"] for o in answers["outcomes"] for d in o["decisions"]}
+    pending = select(Decision).where(Decision.status == "pending", Decision.type_id.in_(names))
+    for d in session.scalars(pending.order_by(Decision.id)):
+        _record(incident, now, "paused", f"Paused decision D-{d.id} ({names[d.type_id]})")
     session.flush()
     return incident, True
 
