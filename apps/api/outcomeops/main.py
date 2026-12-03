@@ -1,25 +1,41 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
-from typing import Literal
+from datetime import datetime, timezone
+from typing import Annotated, Literal
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, Header, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from .db import engine, graph
 from .gaps import scan
-from .incidents import open_incident, resolve, to_dict
+from .incidents import (
+    Conflict, NotApprover, approve, open_incident, resolve, resolve_manually, tick, to_dict,
+)
 from .models import Incident
 from .seed import init_graph
 
 log = logging.getLogger("uvicorn.error")
 
 
+async def _run_worker():
+    while True:
+        try:
+            await asyncio.to_thread(tick)
+        except Exception:
+            log.exception("escalation worker tick failed")
+        await asyncio.sleep(1)
+
+
 @asynccontextmanager
 async def lifespan(app):
     init_graph()
+    worker = asyncio.create_task(_run_worker())
     yield
+    worker.cancel()
 
 
 app = FastAPI(title="OutcomeOps", lifespan=lifespan)
@@ -95,4 +111,49 @@ def get_incident(incident_id: int):
         incident = session.get(Incident, incident_id)
         if incident is None:
             raise HTTPException(404, "Unknown incident")
+        return to_dict(incident)
+
+
+# v1 has no login: "View as" sends the person's id, and the API trusts it.
+ActAs = Annotated[str, Header(alias="X-Act-As")]
+
+
+@app.exception_handler(Conflict)
+def _conflict(request: Request, exc: Conflict):
+    return JSONResponse({"detail": str(exc)}, 409)
+
+
+@app.exception_handler(NotApprover)
+def _not_approver(request: Request, exc: NotApprover):
+    return JSONResponse({"detail": str(exc)}, 403)
+
+
+def _locked_incident(session, incident_id):
+    incident = session.get(Incident, incident_id, with_for_update=True)
+    if incident is None:
+        raise HTTPException(404, "Unknown incident")
+    return incident
+
+
+class ApproveBody(BaseModel):
+    reason: str | None = None
+
+
+@app.post("/incidents/{incident_id}/approve")
+def approve_incident(incident_id: int, act_as: ActAs, body: ApproveBody | None = None):
+    with Session(engine) as session, session.begin():
+        incident = _locked_incident(session, incident_id)
+        approve(incident, act_as, body and body.reason, datetime.now(timezone.utc))
+        return to_dict(incident)
+
+
+@app.post("/incidents/{incident_id}/resolve")
+def resolve_incident(incident_id: int, act_as: ActAs):
+    with graph.session() as session:
+        person = session.run("MATCH (p:Person {id: $id}) RETURN p.name AS name", id=act_as).single()
+    if person is None:
+        raise HTTPException(403, "Unknown person")
+    with Session(engine) as session, session.begin():
+        incident = _locked_incident(session, incident_id)
+        resolve_manually(incident, person["name"], datetime.now(timezone.utc))
         return to_dict(incident)

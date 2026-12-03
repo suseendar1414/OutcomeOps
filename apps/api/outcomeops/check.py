@@ -10,7 +10,9 @@ from sqlalchemy.orm import Session
 
 from .db import engine, graph
 from .gaps import scan
-from .incidents import DEMO_CLOCK, open_incident, resolve, to_dict
+from .incidents import (
+    DEMO_CLOCK, Conflict, NotApprover, advance, approve, open_incident, resolve, resolve_manually, to_dict,
+)
 from .seed import DEMO_ORG, LABELS
 
 COUNTS = {"Team": 6, "Person": 10, "Agent": 4, "Outcome": 4, "Dependency": 6, "FailureMode": 5}
@@ -123,17 +125,57 @@ with Session(engine) as session:
     assert incident.sla_deadline - incident.opened_at == timedelta(minutes=120 / DEMO_CLOCK)
     assert [e["message"] for e in to_dict(incident)["timeline"]] == [
         "Incident opened: Data Warehouse stale (over 6h)", "Paged L1: Data",
+        "Asked Tom Weber to approve: Re-run ingestion, freeze downstream jobs",
     ]
 
     again, created = open_incident(session, routed)
-    assert not created and again.id == incident.id and len(again.events) == 2
-    incident.status = "resolved"
+    assert not created and again.id == incident.id and len(again.events) == 3
+
+    def at(incident, minutes):
+        return incident.opened_at + timedelta(minutes=minutes / DEMO_CLOCK)
+
+    def kinds(incident):
+        return [e.kind for e in incident.events[3:]]
+
+    def refused(error, action, *args):
+        try:
+            action(*args)
+        except error:
+            return True
+        return False
+
+    # Escalates once at 20 min, then stops. Only the approver can approve, once.
+    advance(incident, at(incident, 19))
+    assert kinds(incident) == []
+    advance(incident, at(incident, 20))
+    advance(incident, at(incident, 21))
+    assert kinds(incident) == ["escalated"]
+    assert refused(NotApprover, approve, incident, "person-maya", None, at(incident, 30))
+    approve(incident, "person-tom", None, at(incident, 30))
+    assert refused(Conflict, approve, incident, "person-tom", None, at(incident, 31))
+
+    # The 45 min playbook ends at 75. A very late tick still counts that as inside the 120 min SLA.
+    advance(incident, at(incident, 74))
+    assert incident.status == "recovering"
+    advance(incident, at(incident, 500))
+    assert (incident.status, incident.sla_met) == ("resolved", True)
+    assert kinds(incident) == ["escalated", "approved", "recovering", "resolved", "sla_met"]
+    assert incident.events[-1].message == "SLA met: recovered in 75 min, limit 120 min"
+    assert refused(Conflict, resolve_manually, incident, "Tom Weber", at(incident, 501))
     session.flush()
+
+    # Once resolved, the same failure opens a new incident. Approval stops escalation; late recovery misses.
     after, created = open_incident(session, routed)
     assert created and after.id != incident.id
+    approve(after, "person-tom", "go", at(after, 10))
+    advance(after, at(after, 30))
+    assert kinds(after) == ["approved", "recovering"]
+    resolve_manually(after, "Tom Weber", at(after, 121))
+    assert after.sla_met is False and after.events[-1].kind == "sla_missed"
 
     fallback, _ = open_incident(session, unrouted)
     assert fallback.events[-1].message == "No escalation path. Paged owning team RevOps as fallback"
+    assert refused(Conflict, approve, fallback, "person-maya", None, at(fallback, 1))
 
     for change in ("UPDATE incident_events SET message = 'x'", "DELETE FROM incident_events"):
         try:

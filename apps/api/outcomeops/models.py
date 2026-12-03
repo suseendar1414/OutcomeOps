@@ -27,9 +27,12 @@ class Incident(Base):
     resolved_at: Mapped[datetime | None]
     sla_deadline: Mapped[datetime | None]
     sla_met: Mapped[bool | None]
+    recovery_due_at: Mapped[datetime | None]  # when the approved playbook finishes
     snapshot: Mapped[dict]  # the six answers, frozen when the incident opened
 
     events: Mapped[list["IncidentEvent"]] = relationship(order_by="IncidentEvent.id")
+    timers: Mapped[list["EscalationTimer"]] = relationship(order_by="EscalationTimer.level")
+    approval: Mapped["Approval | None"] = relationship()
 
 
 class IncidentEvent(Base):
@@ -42,3 +45,25 @@ class IncidentEvent(Base):
     at: Mapped[datetime]
     kind: Mapped[str]  # opened, notified, ...
     message: Mapped[str]
+
+
+class EscalationTimer(Base):
+    __tablename__ = "escalation_timers"
+
+    incident_id: Mapped[int] = mapped_column(ForeignKey("incidents.id"), primary_key=True)
+    level: Mapped[int] = mapped_column(primary_key=True)
+    due_at: Mapped[datetime]
+    fired_at: Mapped[datetime | None]
+
+
+class Approval(Base):
+    """Who was asked to approve the playbook, and who did."""
+
+    __tablename__ = "approvals"
+
+    incident_id: Mapped[int] = mapped_column(ForeignKey("incidents.id"), primary_key=True)
+    asked_id: Mapped[str]
+    asked_at: Mapped[datetime]
+    approved_by: Mapped[str | None]
+    approved_at: Mapped[datetime | None]
+    reason: Mapped[str | None]
