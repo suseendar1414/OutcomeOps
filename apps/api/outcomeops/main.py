@@ -36,3 +36,24 @@ def health(response: Response):
             status[name] = "down"
             response.status_code = 503
     return status
+
+
+def _read_graph(tx):
+    nodes = tx.run("MATCH (n) RETURN properties(n) AS props, labels(n)[0] AS type ORDER BY n.id")
+    nodes = [{**r["props"], "type": r["type"]} for r in nodes]
+    edges = tx.run(
+        "MATCH (a)-[r]->(b) "
+        "RETURN properties(r) AS props, a.id AS source, b.id AS target, type(r) AS type "
+        "ORDER BY source, type, target"
+    )
+    edges = [
+        {**r["props"], "source": r["source"], "target": r["target"], "type": r["type"]}
+        for r in edges
+    ]
+    return {"nodes": nodes, "edges": edges}
+
+
+@app.get("/graph")
+def get_graph():
+    with graph.session() as session:
+        return session.execute_read(_read_graph)
