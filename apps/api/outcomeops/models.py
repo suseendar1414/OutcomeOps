@@ -89,3 +89,17 @@ class Decision(Base):
     decided_by: Mapped[str | None]
     decided_at: Mapped[datetime | None]
     reason: Mapped[str | None]
+
+
+class GraphChange(Base):
+    """Who changed accountability, and how. A database trigger rejects updates and deletes."""
+
+    __tablename__ = "graph_changes"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    at: Mapped[datetime]
+    changed_by: Mapped[str]
+    node_id: Mapped[str]
+    field: Mapped[str]  # owner, team, approver, policy, route or playbook
+    before: Mapped[list] = mapped_column(JSONB)
+    after: Mapped[list] = mapped_column(JSONB)

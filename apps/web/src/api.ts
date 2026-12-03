@@ -32,34 +32,45 @@ export type Incident = IncidentSummary & {
   timeline: { at: string; kind: string; message: string }[]
 }
 
-export type Gap = { rule: string; name: string; severity: string; fix: string; node: Ref & { type: string } }
+export type Gap = { rule: string; name: string; severity: 'high' | 'medium' | 'low'; fix: string; node: Ref & { type: string } }
 
 export type Decision = {
   id: number
   type: Ref
+  agent_name: string
+  policy: Ref | null
+  approver: Person | null
   summary: string
+  confidence: number
+  low_confidence: boolean
+  evidence: (Ref & { provided: boolean })[]
   status: 'pending' | 'approved' | 'rejected'
   paused_by_incident: number | null
 }
 
 export type GraphNode = Ref & { type: string; title?: string; criticality?: string; sla_min?: number }
-export type Graph = { nodes: GraphNode[]; edges: { source: string; target: string; type: string }[] }
+export type GraphEdge = { source: string; target: string; type: string; level?: number; after_min?: number }
+export type Graph = { nodes: GraphNode[]; edges: GraphEdge[] }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`/api${path}`, init)
   if (!res.ok) {
     const detail = await res.json().then((b) => b.detail, () => null)
-    throw new Error(typeof detail === 'string' ? detail : `Request failed (${res.status})`)
+    const message = Array.isArray(detail) ? detail[0]?.msg : detail // validation errors come as a list
+    throw new Error(message ?? `Request failed (${res.status})`)
   }
   return res.json()
 }
 
-export const post = <T>(path: string, body?: unknown, actAs?: string) =>
+const send = <T>(method: string, path: string, body?: unknown, actAs?: string) =>
   request<T>(path, {
-    method: 'POST',
+    method,
     headers: { 'Content-Type': 'application/json', ...(actAs && { 'X-Act-As': actAs }) },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
+
+export const post = <T>(path: string, body?: unknown, actAs?: string) => send<T>('POST', path, body, actAs)
+export const put = (path: string, body: unknown, actAs: string) => send('PUT', path, body, actAs)
 
 // Server time minus browser time. On the demo clock, one second of drift is a whole minute.
 export let clockOffset = 0

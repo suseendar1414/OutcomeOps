@@ -105,6 +105,11 @@ export function Overview() {
                 </li>
               ))}
             </ul>
+            {found.length > 0 && (
+              <a href="#gaps" className="mt-2.5 inline-block font-semibold underline">
+                See all {plural(found.length, 'gap')}
+              </a>
+            )}
           </Card>
         </div>
       </div>

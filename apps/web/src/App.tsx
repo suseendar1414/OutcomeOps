@@ -1,6 +1,8 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useState, useSyncExternalStore } from 'react'
-import { post, useGraph, useIncidents, type Incident } from './api'
+import { post, useGaps, useGraph, useIncidents, type Incident } from './api'
+import { Decisions } from './pages/Decisions'
+import { Gaps } from './pages/Gaps'
 import { IncidentPage } from './pages/Incident'
 import { Overview } from './pages/Overview'
 import { Button, ErrorNote, Pill } from './ui'
@@ -14,7 +16,7 @@ const NAV = [
   ['outcomes', 'Outcomes'],
   ['registry', 'Registry'],
 ] as const
-const BUILT = ['overview', 'incident']
+const BUILT = ['overview', 'incident', 'gaps', 'decisions']
 
 const useHash = () =>
   useSyncExternalStore(
@@ -30,10 +32,12 @@ export function App() {
   const view = BUILT.includes(page) ? page : 'overview'
   const incidents = useIncidents()
   const graph = useGraph()
+  const gaps = useGaps()
   const [savedActAs, setActAs] = useState(() => localStorage.getItem('actAs') ?? 'person-alex')
 
   const list = incidents.data?.incidents ?? []
   const active = list.filter((i) => i.status !== 'resolved').length
+  const badges: Record<string, number | undefined> = { incident: active, gaps: gaps.data?.gaps.length }
   const clock = incidents.data?.demo_clock ?? 1
   const people = graph.data?.nodes.filter((n) => n.type === 'Person') ?? []
   const actAs = people.some((p) => p.id === savedActAs) ? savedActAs : (people[0]?.id ?? '')
@@ -55,9 +59,7 @@ export function App() {
                 className={`flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 font-semibold ${view === key ? 'bg-[#232a32] text-white' : 'text-[#c9d0d6] hover:bg-[#1e242b]'}`}
               >
                 {label}
-                {key === 'incident' && active > 0 && (
-                  <span className="rounded-full bg-bad px-2 text-xs text-white">{active}</span>
-                )}
+                {!!badges[key] && <span className="rounded-full bg-bad px-2 text-xs text-white">{badges[key]}</span>}
               </a>
             ) : (
               <span key={key} title="Not built yet" className="px-2.5 py-2 font-semibold text-[#c9d0d6] opacity-45">
@@ -99,6 +101,10 @@ export function App() {
           <ErrorNote error={incidents.error ?? graph.error} />
           {view === 'incident' ? (
             <IncidentPage key={incidentId} id={incidentId} loading={incidents.isPending} demoClock={clock} actAs={actAs} />
+          ) : view === 'gaps' ? (
+            <Gaps actAs={actAs} />
+          ) : view === 'decisions' ? (
+            <Decisions actAs={actAs} />
           ) : (
             <Overview />
           )}

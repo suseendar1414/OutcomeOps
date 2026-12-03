@@ -202,7 +202,10 @@ function Recovery({ incident: i, actAs }: { incident: Incident; actAs: string })
         </p>
       ) : (
         <p className="mb-2.5 text-muted">
-          No playbook exists for this failure. This is the kind of gap OutcomeOps flags before it happens.
+          No playbook exists for this failure. This is the kind of gap OutcomeOps flags before it happens.{' '}
+          <a href="#gaps" className="font-semibold underline">
+            Fix it in Gaps
+          </a>
         </p>
       )}
       {i.status !== 'resolved' && (

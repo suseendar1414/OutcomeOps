@@ -8,7 +8,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
-from . import decisions
+from . import decisions, registry
 from .db import engine, graph
 from .gaps import scan
 from .incidents import (
@@ -119,6 +119,35 @@ with graph, graph.session() as session, session.begin_transaction() as tx:
         "CREATE (e)-[:ROUTES_TO {level: 2, after_min: 15}]->(p)"
     ).consume()
     assert ("escalation_ends_at_team", "fm-pricing") not in found(tx)
+
+    # Fixing every seeded gap through the registry reaches 100%.
+    tx.run("MATCH (n) DETACH DELETE n").consume()
+    tx.run(DEMO_ORG).consume()
+    registry.set_link(tx, "agents", "team", "agent-access", "team-people")
+    registry.set_link(tx, "policies", "approver", "policy-least-privilege", "person-daniel")
+    registry.set_route(tx, "failure-modes", "fm-contract", [
+        {"target_id": "team-revops", "after_min": 0}, {"target_id": "person-nina", "after_min": 15},
+    ])
+    before, after = registry.set_route(tx, "failure-modes", "fm-pricing", [
+        {"target_id": "team-revops", "after_min": 0}, {"target_id": "person-maya", "after_min": 30},
+    ])
+    assert ([s["id"] for s in before], [s["id"] for s in after]) == (["team-revops"], ["team-revops", "person-maya"])
+    registry.set_playbook(tx, "fm-contract", "Manual contract flow", 30, "person-nina")
+    assert (scan(tx)["coverage"], found(tx)) == (100, set())
+    assert answers(tx, "fm-contract") == (["maya"], "team-revops", ["team-revops", "person-nina"], "nina", 240)
+
+    # Links are replaced, not added to, and replaced routes and playbooks leave nothing behind.
+    before, after = registry.set_link(tx, "outcomes", "owner", "outcome-deal", "person-sam")
+    assert (before[0]["id"], after[0]["id"]) == ("person-maya", "person-sam") and found(tx) == set()
+    registry.set_playbook(tx, "fm-contract", "Second version", 20, "person-nina")
+    orphans = tx.run("MATCH (n:EscalationPath|Playbook) WHERE NOT EXISTS { (n)<--() } RETURN count(n) AS n").single()["n"]
+    assert orphans == 0, orphans
+    for args in [("agents", "team", "agent-nope", "team-it"), ("agents", "team", "agent-sre", "person-sam")]:
+        try:
+            registry.set_link(tx, *args)
+        except registry.NotFound:
+            continue
+        raise AssertionError(f"accepted {args}")
 
     tx.rollback()
 # Incidents. Made-up failure ids avoid clashing with real open incidents.
@@ -236,4 +265,4 @@ with Session(engine) as session:
     assert refused(decisions.InvalidDecision, proposal, "decision-rollback", "agent-sre", ["evidence-win-loss"])
     session.rollback()
 
-print("seed, gap rules, incidents and decisions ok")
+print("seed, gap rules, registry, incidents and decisions ok")

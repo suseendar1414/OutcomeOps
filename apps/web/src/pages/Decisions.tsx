@@ -1,0 +1,119 @@
+import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { post, useDecisions, type Decision } from '../api'
+import { Button, ErrorNote, Pill } from '../ui'
+
+export function Decisions({ actAs }: { actAs: string }) {
+  const client = useQueryClient()
+  const { data, error } = useDecisions()
+  const decide = useMutation({
+    mutationFn: ({ id, action }: { id: number; action: 'approve' | 'reject' }) =>
+      post(`/decisions/${id}/${action}`, undefined, actAs),
+    onSettled: () => {
+      client.invalidateQueries({ queryKey: ['decisions'] })
+      client.invalidateQueries({ queryKey: ['gaps'] })
+    },
+  })
+  if (!data) return <ErrorNote error={error} />
+  const pending = data.filter((d) => d.status === 'pending').length
+
+  const approve = (d: Decision) => {
+    const missing = d.evidence.filter((e) => !e.provided).map((e) => e.name)
+    const concerns = [
+      d.low_confidence && `confidence is only ${d.confidence.toFixed(2)}`,
+      missing.length > 0 && `missing evidence: ${missing.join(', ')}`,
+    ].filter(Boolean)
+    if (concerns.length && !confirm(`D-${d.id}: ${concerns.join('; ')}. Approve anyway? It will be listed as a gap.`)) return
+    decide.mutate({ id: d.id, action: 'approve' })
+  }
+
+  return (
+    <>
+      <h1>
+        {pending === 0
+          ? 'No AI decisions are waiting'
+          : `${pending} AI decision${pending === 1 ? ' is' : 's are'} waiting on a human`}
+      </h1>
+      <p className="mt-1.5 mb-6 text-muted">
+        Each decision shows the policy it rests on, the evidence attached and the agent's confidence.
+      </p>
+      <ErrorNote error={decide.error} />
+      <div className="mt-2 overflow-x-auto rounded-xl border border-line p-2">
+        <table className="w-full min-w-[960px] text-left text-sm">
+          <thead className="text-xs text-muted">
+            <tr>
+              {['ID', 'Decision', 'Agent', 'Policy', 'Confidence', 'Evidence', 'Approver', 'Status'].map((h) => (
+                <th key={h} className="border-b border-line p-2 font-semibold">
+                  {h}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line">
+            {data.map((d) => (
+              <tr key={d.id} className="align-top">
+                <td className="p-2 whitespace-nowrap">D-{d.id}</td>
+                <td className="p-2">
+                  <b>{d.type.name}</b>
+                  <br />
+                  <span className="text-muted">{d.summary}</span>
+                </td>
+                <td className="p-2">{d.agent_name}</td>
+                <td className="p-2">{d.policy?.name ?? <Pill tone="bad">None</Pill>}</td>
+                <td className="p-2">
+                  <Pill tone={d.low_confidence ? 'bad' : 'neutral'}>{d.confidence.toFixed(2)}</Pill>
+                </td>
+                <td className="p-2">
+                  <ul className="flex flex-wrap gap-1">
+                    {d.evidence.map((e) => (
+                      <li key={e.id}>
+                        <Pill tone={e.provided ? 'neutral' : 'bad'}>{e.provided ? e.name : `Missing: ${e.name}`}</Pill>
+                      </li>
+                    ))}
+                  </ul>
+                </td>
+                <td className="p-2">{d.approver?.name ?? <Pill tone="bad">None</Pill>}</td>
+                <td className="p-2">
+                  <Status decision={d} />
+                  {d.status === 'pending' && d.approver?.id === actAs && (
+                    <div className="mt-2 flex gap-1.5">
+                      {!d.paused_by_incident && (
+                        <Button look="primary" disabled={decide.isPending} onClick={() => approve(d)}>
+                          Approve
+                        </Button>
+                      )}
+                      <Button
+                        disabled={decide.isPending}
+                        onClick={() =>
+                          confirm(`Reject D-${d.id}? This can't be undone.`) && decide.mutate({ id: d.id, action: 'reject' })
+                        }
+                      >
+                        Reject
+                      </Button>
+                    </div>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p className="mt-4 text-sm text-muted">
+        Confidence under 0.70 and missing evidence are shown in red. Approve and Reject appear only for the policy's
+        approver: try “View as” Nina Patel or Arjun Rao.
+      </p>
+    </>
+  )
+}
+
+const Status = ({ decision: d }: { decision: Decision }) =>
+  d.paused_by_incident ? (
+    <a href={`#incident/${d.paused_by_incident}`} className="underline">
+      <Pill tone="warn">Paused by incident {d.paused_by_incident}</Pill>
+    </a>
+  ) : d.status === 'pending' ? (
+    <Pill tone="warn">Pending</Pill>
+  ) : d.status === 'approved' ? (
+    <Pill tone="good">Approved</Pill>
+  ) : (
+    <Pill tone="neutral">Rejected</Pill>
+  )

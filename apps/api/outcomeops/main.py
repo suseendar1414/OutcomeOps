@@ -8,17 +8,17 @@ from typing import Annotated, Literal
 from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from . import decisions
+from . import decisions, registry
 from .db import engine, graph
 from .gaps import order, scan
 from .incidents import (
     DEMO_CLOCK, Conflict, NotApprover, approve, open_incident, resolve, resolve_manually, summary, tick, to_dict,
 )
-from .models import Decision, Incident
+from .models import Decision, GraphChange, Incident
 from .seed import init_graph
 from .seed.decisions import seed_decisions
 
@@ -203,6 +203,11 @@ def _invalid_decision(request: Request, exc: decisions.InvalidDecision):
     return JSONResponse({"detail": str(exc)}, 422)
 
 
+@app.exception_handler(registry.NotFound)
+def _not_found(request: Request, exc: registry.NotFound):
+    return JSONResponse({"detail": str(exc)}, 404)
+
+
 def _locked_incident(session, incident_id):
     incident = session.get(Incident, incident_id, with_for_update=True)
     if incident is None:
@@ -222,15 +227,20 @@ def approve_incident(incident_id: int, act_as: ActAs, body: ReasonBody | None = 
         return to_dict(incident)
 
 
-@app.post("/incidents/{incident_id}/resolve")
-def resolve_incident(incident_id: int, act_as: ActAs):
+def _person_name(person_id):
     with graph.session() as session:
-        person = session.run("MATCH (p:Person {id: $id}) RETURN p.name AS name", id=act_as).single()
+        person = session.run("MATCH (p:Person {id: $id}) RETURN p.name AS name", id=person_id).single()
     if person is None:
         raise HTTPException(403, "Unknown person")
+    return person["name"]
+
+
+@app.post("/incidents/{incident_id}/resolve")
+def resolve_incident(incident_id: int, act_as: ActAs):
+    name = _person_name(act_as)
     with Session(engine) as session, session.begin():
         incident = _locked_incident(session, incident_id)
-        resolve_manually(incident, person["name"], datetime.now(timezone.utc))
+        resolve_manually(incident, name, datetime.now(timezone.utc))
         return to_dict(incident)
 
 
@@ -255,3 +265,66 @@ def decide(decision_id: int, action: Literal["approve", "reject"], act_as: ActAs
             session, types, decision, verdict, act_as, body and body.reason, datetime.now(timezone.utc)
         )
         return decisions.to_dict(decision, types, decisions.paused_types(session))
+
+
+def _change_graph(act_as, node_id, field, change, *args):
+    """Apply a registry change and log who made it. If logging fails, the change is undone."""
+    _person_name(act_as)
+    with Session(engine) as session, session.begin():
+        with graph.session() as graph_session, graph_session.begin_transaction() as tx:
+            before, after = change(tx, *args)
+            session.add(GraphChange(
+                at=datetime.now(timezone.utc), changed_by=act_as, node_id=node_id,
+                field=field, before=before, after=after,
+            ))
+            session.flush()
+            tx.commit()
+    return {"before": before, "after": after}
+
+
+class RouteStep(BaseModel):
+    target_id: str
+    after_min: int = Field(ge=0, le=100_000)
+
+
+class RouteBody(BaseModel):
+    steps: list[RouteStep] = Field(min_length=1, max_length=10)
+
+    @field_validator("steps")
+    @classmethod
+    def in_time_order(cls, steps):
+        times = [s.after_min for s in steps]
+        if times != sorted(times):
+            raise ValueError("each level must come no earlier than the one before")
+        return steps
+
+
+class PlaybookBody(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    duration_min: int = Field(ge=1, le=100_000)
+    approver_id: str
+
+
+class LinkBody(BaseModel):
+    target_id: str
+
+
+@app.put("/{kind}/{node_id}/route")
+def put_route(kind: Literal["failure-modes", "outcomes"], node_id: str, body: RouteBody, act_as: ActAs):
+    steps = [s.model_dump() for s in body.steps]
+    return _change_graph(act_as, node_id, "route", registry.set_route, kind, node_id, steps)
+
+
+@app.put("/failure-modes/{node_id}/playbook")
+def put_playbook(node_id: str, body: PlaybookBody, act_as: ActAs):
+    return _change_graph(
+        act_as, node_id, "playbook", registry.set_playbook, node_id, body.name, body.duration_min, body.approver_id
+    )
+
+
+@app.put("/{kind}/{node_id}/{link}")
+def put_link(kind: str, node_id: str, link: str, body: LinkBody, act_as: ActAs):
+    """Set an owner, team, approver or policy. registry.LINKS lists the valid combinations."""
+    if (kind, link) not in registry.LINKS:
+        raise HTTPException(404, "Not Found")
+    return _change_graph(act_as, node_id, link, registry.set_link, kind, link, node_id, body.target_id)
