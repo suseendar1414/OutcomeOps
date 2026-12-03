@@ -190,15 +190,18 @@ def tick():
             log.exception("could not advance incident %s", incident_id)
 
 
-def to_dict(incident):
+def summary(incident):
     fields = [
         "id", "failure_mode_id", "severity", "status", "opened_at", "resolved_at",
         "sla_deadline", "sla_met", "recovery_due_at", "snapshot",
     ]
+    return {f: getattr(incident, f) for f in fields}
+
+
+def to_dict(incident):
     approval = incident.approval
     return {
-        **{f: getattr(incident, f) for f in fields},
-        "demo_clock": DEMO_CLOCK,
+        **summary(incident),
         "approval": approval and {
             f: getattr(approval, f) for f in ["asked_id", "asked_at", "approved_by", "approved_at", "reason"]
         },

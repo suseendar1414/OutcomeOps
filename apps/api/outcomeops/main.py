@@ -1,11 +1,13 @@
 import asyncio
+import json
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, Header, HTTPException, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
@@ -14,7 +16,7 @@ from . import decisions
 from .db import engine, graph
 from .gaps import order, scan
 from .incidents import (
-    Conflict, NotApprover, approve, open_incident, resolve, resolve_manually, tick, to_dict,
+    DEMO_CLOCK, Conflict, NotApprover, approve, open_incident, resolve, resolve_manually, summary, tick, to_dict,
 )
 from .models import Decision, Incident
 from .seed import init_graph
@@ -138,6 +140,20 @@ def post_event(event: Annotated[FailureEvent | DecisionEvent, Field(discriminato
         return to_dict(incident)
 
 
+@app.get("/incidents")
+def list_incidents():
+    """Active incidents first, then the newest resolved ones."""
+    with Session(engine) as session:
+        rows = session.scalars(
+            select(Incident).order_by(Incident.status == "resolved", Incident.id.desc()).limit(50)
+        )
+        return {
+            "now": datetime.now(timezone.utc),  # lets the browser correct for clock drift
+            "demo_clock": DEMO_CLOCK,
+            "incidents": [summary(i) for i in rows],
+        }
+
+
 @app.get("/incidents/{incident_id}")
 def get_incident(incident_id: int):
     with Session(engine) as session:
@@ -145,6 +161,27 @@ def get_incident(incident_id: int):
         if incident is None:
             raise HTTPException(404, "Unknown incident")
         return to_dict(incident)
+
+
+@app.get("/incidents/{incident_id}/stream")
+async def stream_incident(incident_id: int):
+    """Server-Sent Events: the incident now, again on every change, until it is resolved."""
+    incident = await asyncio.to_thread(get_incident, incident_id)  # 404s before streaming starts
+
+    async def events():
+        # ponytail: one query a second per viewer; use LISTEN/NOTIFY if many people watch
+        current, last = incident, None
+        while True:
+            data = json.dumps(jsonable_encoder(current))
+            if data != last:
+                yield f"data: {data}\n\n"
+                last = data
+            if current["status"] == "resolved":
+                return
+            await asyncio.sleep(1)
+            current = await asyncio.to_thread(get_incident, incident_id)
+
+    return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 
 # v1 has no login: "View as" sends the person's id, and the API trusts it.

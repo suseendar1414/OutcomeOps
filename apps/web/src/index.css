@@ -1,0 +1,33 @@
+@import 'tailwindcss';
+@import '@fontsource-variable/manrope';
+
+/* Colours from the approved mockup */
+@theme {
+  --font-sans: 'Manrope Variable', system-ui, sans-serif;
+  --color-ink: #101418;
+  --color-muted: #5b6670;
+  --color-line: #e3e6ea;
+  --color-panel: #f6f7f9;
+  --color-brand: #ffd84a;
+  --color-bad: #d63a2f;
+  --color-bad-soft: #fdecea;
+  --color-warn: #9a5c00;
+  --color-warn-soft: #fff4e0;
+  --color-good: #1a7a43;
+  --color-good-soft: #e6f5ec;
+}
+
+@layer base {
+  body {
+    @apply bg-white text-[15px] leading-normal text-ink;
+  }
+  h1 {
+    @apply text-3xl leading-tight font-extrabold tracking-tight;
+  }
+  h2 {
+    @apply mb-3 text-lg font-bold;
+  }
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+}
