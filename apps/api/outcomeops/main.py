@@ -1,11 +1,16 @@
 import logging
 from contextlib import asynccontextmanager
+from typing import Literal
 
-from fastapi import FastAPI, Response
+from fastapi import FastAPI, HTTPException, Response
+from pydantic import BaseModel
 from sqlalchemy import text
+from sqlalchemy.orm import Session
 
 from .db import engine, graph
 from .gaps import scan
+from .incidents import open_incident, resolve, to_dict
+from .models import Incident
 from .seed import init_graph
 
 log = logging.getLogger("uvicorn.error")
@@ -64,3 +69,30 @@ def get_graph():
 def get_gaps():
     with graph.session() as session:
         return session.execute_read(scan)
+
+
+class FailureEvent(BaseModel):
+    type: Literal["failure"]
+    failure_mode_id: str
+
+
+@app.post("/events", status_code=201)
+def post_event(event: FailureEvent, response: Response):
+    with graph.session() as session:
+        answers = session.execute_read(resolve, event.failure_mode_id)
+    if answers is None:
+        raise HTTPException(404, "Unknown failure mode")
+    with Session(engine) as session, session.begin():
+        incident, created = open_incident(session, answers)
+        if not created:
+            response.status_code = 200
+        return to_dict(incident)
+
+
+@app.get("/incidents/{incident_id}")
+def get_incident(incident_id: int):
+    with Session(engine) as session:
+        incident = session.get(Incident, incident_id)
+        if incident is None:
+            raise HTTPException(404, "Unknown incident")
+        return to_dict(incident)

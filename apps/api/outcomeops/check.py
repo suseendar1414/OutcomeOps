@@ -1,11 +1,17 @@
-"""Check the seed file, gap rules and incident resolution. Runs in a rolled-back transaction, so live data is untouched.
+"""Check the seed file, gap rules and incidents. Everything is rolled back, so live data is untouched.
 
-docker compose -f deploy/docker-compose.yml exec api python -m outcomeops.seed.check
+docker compose -f deploy/docker-compose.yml exec api python -m outcomeops.check
 """
-from . import DEMO_ORG, LABELS
-from ..db import graph
-from ..gaps import scan
-from ..incidents import resolve
+from datetime import timedelta
+
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Session
+
+from .db import engine, graph
+from .gaps import scan
+from .incidents import DEMO_CLOCK, open_incident, resolve, to_dict
+from .seed import DEMO_ORG, LABELS
 
 COUNTS = {"Team": 6, "Person": 10, "Agent": 4, "Outcome": 4, "Dependency": 6, "FailureMode": 5}
 SEED_GAPS = {
@@ -64,6 +70,7 @@ with graph, graph.session() as session, session.begin_transaction() as tx:
     for failure, want in ANSWERS.items():
         assert answers(tx, failure) == want, f"{failure}: got {answers(tx, failure)}"
     assert resolve(tx, "fm-nope") is None
+    routed, unrouted = resolve(tx, "fm-dw"), resolve(tx, "fm-contract")
 
     # Fallbacks for a failure with no route: outcome route, then owning team, then nobody.
     assert resolve(tx, "fm-contract")["route_from"] == "owning_team"
@@ -108,4 +115,34 @@ with graph, graph.session() as session, session.begin_transaction() as tx:
     assert ("escalation_ends_at_team", "fm-pricing") not in found(tx)
 
     tx.rollback()
-print("seed, gap rules and incident resolution ok")
+# Incidents. Made-up failure ids avoid clashing with real open incidents.
+routed["failure"]["id"], unrouted["failure"]["id"] = "check-routed", "check-unrouted"
+with Session(engine) as session:
+    incident, created = open_incident(session, routed)
+    assert created and (incident.status, incident.severity) == ("open", "P1")
+    assert incident.sla_deadline - incident.opened_at == timedelta(minutes=120 / DEMO_CLOCK)
+    assert [e["message"] for e in to_dict(incident)["timeline"]] == [
+        "Incident opened: Data Warehouse stale (over 6h)", "Paged L1: Data",
+    ]
+
+    again, created = open_incident(session, routed)
+    assert not created and again.id == incident.id and len(again.events) == 2
+    incident.status = "resolved"
+    session.flush()
+    after, created = open_incident(session, routed)
+    assert created and after.id != incident.id
+
+    fallback, _ = open_incident(session, unrouted)
+    assert fallback.events[-1].message == "No escalation path. Paged owning team RevOps as fallback"
+
+    for change in ("UPDATE incident_events SET message = 'x'", "DELETE FROM incident_events"):
+        try:
+            with session.begin_nested():
+                session.execute(text(change))
+        except DBAPIError as e:
+            assert "append-only" in str(e), e
+        else:
+            raise AssertionError(f"timeline allowed: {change}")
+    session.rollback()
+
+print("seed, gap rules and incidents ok")

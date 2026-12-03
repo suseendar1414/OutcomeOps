@@ -1,5 +1,5 @@
 // Sample org from the approved mockup. One statement, so it loads fully or not at all.
-// Five gaps are deliberate; each is marked GAP. seed/check.py asserts them.
+// Five gaps are deliberate; each is marked GAP. outcomeops/check.py asserts them.
 CREATE
 // Teams
 (revops:Team {id: 'team-revops', name: 'RevOps'}),

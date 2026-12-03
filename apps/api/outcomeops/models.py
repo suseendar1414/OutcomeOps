@@ -1,0 +1,44 @@
+from datetime import datetime
+
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Text, text
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+class Base(DeclarativeBase):
+    type_annotation_map = {str: Text, datetime: DateTime(timezone=True), dict: JSONB}
+
+
+class Incident(Base):
+    __tablename__ = "incidents"
+    __table_args__ = (
+        CheckConstraint("status IN ('open', 'recovering', 'resolved')", name="incidents_status"),
+        Index(
+            "incidents_one_active_per_failure", "failure_mode_id",
+            unique=True, postgresql_where=text("status <> 'resolved'"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    failure_mode_id: Mapped[str]
+    severity: Mapped[str | None]
+    status: Mapped[str]
+    opened_at: Mapped[datetime]
+    resolved_at: Mapped[datetime | None]
+    sla_deadline: Mapped[datetime | None]
+    sla_met: Mapped[bool | None]
+    snapshot: Mapped[dict]  # the six answers, frozen when the incident opened
+
+    events: Mapped[list["IncidentEvent"]] = relationship(order_by="IncidentEvent.id")
+
+
+class IncidentEvent(Base):
+    """Audit timeline. A database trigger rejects updates and deletes."""
+
+    __tablename__ = "incident_events"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    incident_id: Mapped[int] = mapped_column(ForeignKey("incidents.id"), index=True)
+    at: Mapped[datetime]
+    kind: Mapped[str]  # opened, notified, ...
+    message: Mapped[str]
