@@ -1,11 +1,14 @@
-import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { useState, useSyncExternalStore } from 'react'
-import { post, useGaps, useGraph, useIncidents, type Incident } from './api'
+import { lazy, Suspense, useState, useSyncExternalStore } from 'react'
+import { useGaps, useGraph, useIncidents } from './api'
 import { Decisions } from './pages/Decisions'
 import { Gaps } from './pages/Gaps'
 import { IncidentPage } from './pages/Incident'
 import { Overview } from './pages/Overview'
+import { useSimulate } from './simulate'
 import { Button, ErrorNote, Pill } from './ui'
+
+// React Flow is as big as the rest of the app, so load it only when needed.
+const GraphPage = lazy(() => import('./pages/Graph').then((m) => ({ default: m.GraphPage })))
 
 const NAV = [
   ['overview', 'Overview'],
@@ -16,7 +19,7 @@ const NAV = [
   ['outcomes', 'Outcomes'],
   ['registry', 'Registry'],
 ] as const
-const BUILT = ['overview', 'incident', 'gaps', 'decisions']
+const BUILT = ['overview', 'incident', 'graph', 'gaps', 'decisions']
 
 const useHash = () =>
   useSyncExternalStore(
@@ -101,6 +104,10 @@ export function App() {
           <ErrorNote error={incidents.error ?? graph.error} />
           {view === 'incident' ? (
             <IncidentPage key={incidentId} id={incidentId} loading={incidents.isPending} demoClock={clock} actAs={actAs} />
+          ) : view === 'graph' ? (
+            <Suspense>
+              <GraphPage selected={param} />
+            </Suspense>
           ) : view === 'gaps' ? (
             <Gaps actAs={actAs} />
           ) : view === 'decisions' ? (
@@ -116,18 +123,7 @@ export function App() {
 
 function SimulateFailure() {
   const { data } = useGraph()
-  const client = useQueryClient()
-  const simulate = useMutation({
-    mutationFn: (failureId: string) =>
-      post<Incident>('/events', { type: 'failure', failure_mode_id: failureId }),
-    onSuccess: (incident) => {
-      client.setQueryData(['incident', incident.id], incident)
-      client.invalidateQueries({ queryKey: ['incidents'] })
-      client.invalidateQueries({ queryKey: ['decisions'] })
-      document.getElementById('simulate')?.hidePopover()
-      location.hash = `incident/${incident.id}`
-    },
-  })
+  const simulate = useSimulate()
   const nodes = new Map(data?.nodes.map((n) => [n.id, n]))
   const failures = data?.edges.filter((e) => e.type === 'CAN_FAIL_AS') ?? []
 
@@ -147,7 +143,9 @@ function SimulateFailure() {
             <button
               key={e.target}
               disabled={simulate.isPending}
-              onClick={() => simulate.mutate(e.target)}
+              onClick={() =>
+                simulate.mutate(e.target, { onSuccess: () => document.getElementById('simulate')?.hidePopover() })
+              }
               className="block w-full rounded-md px-2.5 py-2 text-left hover:bg-panel"
             >
               {nodes.get(e.target)!.name}

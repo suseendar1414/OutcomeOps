@@ -11,7 +11,8 @@ services:
     ports: ["127.0.0.1:7474:7474", "127.0.0.1:7687:7687"]
     volumes: [neo4j:/data]
     healthcheck:
-      test: ["CMD", "cypher-shell", "-u", "neo4j", "-p", "outcomeops", "RETURN 1"]
+      # Not cypher-shell: it starts a JVM on every check, which keeps the CPU busy.
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:7474"]
       interval: 5s
       timeout: 10s
       retries: 30
