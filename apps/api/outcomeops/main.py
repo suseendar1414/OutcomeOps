@@ -5,6 +5,7 @@ from fastapi import FastAPI, Response
 from sqlalchemy import text
 
 from .db import engine, graph
+from .gaps import scan
 from .seed import init_graph
 
 log = logging.getLogger("uvicorn.error")
@@ -57,3 +58,9 @@ def _read_graph(tx):
 def get_graph():
     with graph.session() as session:
         return session.execute_read(_read_graph)
+
+
+@app.get("/gaps")
+def get_gaps():
+    with graph.session() as session:
+        return session.execute_read(scan)
