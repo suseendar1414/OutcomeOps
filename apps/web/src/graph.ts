@@ -1,6 +1,6 @@
 import type { Gap, Graph, GraphNode } from './api'
 
-const TEAM_COLOURS = ['#d9822b', '#c2407a', '#6b7d8f', '#0f8f7e', '#8a4fd8', '#2f6fde']
+const TEAM_COLOURS = ['#d9822b', '#c2407a', '#6b7d8f', '#0f8f7e', '#8a4fd8', '#2f6fde', '#4d7c0f']
 
 /** Lookups over the raw graph, plus the simplified links this screen draws. */
 export function index({ nodes, edges }: Graph) {

@@ -29,6 +29,7 @@ PLAYBOOK = ("Playbook", {"approver": ("APPROVER", "Person", True)})
 # Links that can be set on their own, which is how the Gaps screen fixes them.
 LINKS = {("outcomes", "owner"), ("agents", "team"), ("dependencies", "team"), ("teams", "lead"), ("playbooks", "approver")}
 ROUTES = {"failure-modes": ("FailureMode", "TRIGGERS"), "outcomes": ("Outcome", "AT_RISK_TRIGGERS")}
+# Configuration. Decisions, subjects and evidence are records of what happened, so they are not in here.
 LABELS = [label for label, _ in KINDS.values()] + ["PolicyVersion", "EscalationPath", "Playbook"]
 
 
@@ -45,8 +46,9 @@ class Invalid(Exception):
 
 
 def create_constraints(session):
-    for label in LABELS:
+    for label in [*LABELS, "Decision", "Subject", "Evidence"]:
         session.run(f"CREATE CONSTRAINT IF NOT EXISTS FOR (n:{label}) REQUIRE n.id IS UNIQUE").consume()
+    session.run("CREATE CONSTRAINT IF NOT EXISTS FOR (n:Decision) REQUIRE n.request_key IS UNIQUE").consume()
 
 
 def new_id(kind):

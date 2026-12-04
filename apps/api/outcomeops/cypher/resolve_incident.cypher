@@ -19,11 +19,6 @@ RETURN
         MATCH (o)-[:AT_RISK_TRIGGERS]->(:EscalationPath)-[r:ROUTES_TO]->(t)
         RETURN t {.id, .name, .title, type: labels(t)[0], level: r.level, after_min: r.after_min} AS step
         ORDER BY r.level, t:Team DESC, t.id
-      },
-      decisions: COLLECT {
-        MATCH (d:DecisionType)-[:AFFECTS]->(o)
-        RETURN d {.id, .name}
-        ORDER BY d.id
       }
     }
     ORDER BY o.sla_min, o.id

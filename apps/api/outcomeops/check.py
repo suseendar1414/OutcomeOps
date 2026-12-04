@@ -15,11 +15,11 @@ from .gaps import scan
 from .incidents import (
     DEMO_CLOCK, Conflict, NotApprover, advance, approve, open_incident, resolve, resolve_manually, to_dict,
 )
-from .models import Decision
+from .schemas import Proposal
 
 EXAMPLE = Path(__file__).with_name("example_org.yaml").read_text()
 
-COUNTS = {"Team": 6, "Person": 10, "Agent": 4, "Outcome": 4, "Dependency": 6, "FailureMode": 5}
+COUNTS = {"Team": 7, "Person": 11, "Agent": 5, "Outcome": 4, "Dependency": 6, "FailureMode": 5}
 SEED_GAPS = {
     ("no_owning_team", "agent-access"),
     ("no_escalation_path", "fm-contract"),
@@ -112,13 +112,12 @@ with graph, graph.session() as session, session.begin_transaction() as tx:
     load(tx)
     result = scan(tx)
     assert found(tx) == SEED_GAPS, found(tx)
-    assert (result["checks"], result["coverage"]) == (37, 86), result
+    assert (result["checks"], result["coverage"]) == (38, 87), result
 
     for failure, want in ANSWERS.items():
         assert answers(tx, failure) == want, f"{failure}: got {answers(tx, failure)}"
     assert resolve(tx, "fm-nope") is None
     routed, unrouted = resolve(tx, "fm-dw"), resolve(tx, "fm-contract")
-    types = decisions.load_types(tx)
 
     # Fallbacks for a failure with no route: outcome route, then owning team, then nobody.
     assert resolve(tx, "fm-contract")["route_from"] == "owning_team"
@@ -212,12 +211,121 @@ with graph, graph.session() as session, session.begin_transaction() as tx:
     assert [s["id"] for s in r["route"]] == ["team-data", "person-tom"]
     refused(registry.NotFound, registry.save, tx, "teams", "team-it", {"name": "IT", "lead": "team-data"})
 
+    # Decisions, judged against the example org's policies. Postgres is rolled back too.
+    tx.run("MATCH (n) DETACH DELETE n").consume()
+    load(tx)
+    now = datetime.now(timezone.utc)
+    BOTH = {
+        "discount": ["win_loss_history", "competitor_quote"], "deletion": ["verified_identity", "request_record"],
+        "rollback": ["error_rate_graph", "deploy_diff"], "grant": ["manager_request", "role_catalogue_match"],
+    }
+    AGENTS = {"discount": "agent-pricing", "deletion": "agent-privacy", "rollback": "agent-sre", "grant": "agent-access"}
+
+    with Session(engine) as pg:
+        pg.execute(text("UPDATE incidents SET status = 'resolved'"))
+
+        def proposal(kind="discount", value=None, subject="acme", **changes):
+            return Proposal.model_validate({
+                "decision_type_id": kind, "agent_id": AGENTS[kind], "summary": "x", "confidence": 0.9, "value": value,
+                "subject": subject and {"kind": "customer", "external_id": subject}, "evidence": BOTH[kind], **changes,
+            })
+
+        def propose(*args, at=now, **changes):
+            return decisions.propose(pg, tx, proposal(*args, **changes), at)[0]
+
+        def decide(decision, verdict, person):
+            return decisions.decide(pg, tx, decision["id"], verdict, person, None, now)
+
+        # Two teams' agents share one limit of 30 per customer. Preflight agrees and records nothing.
+        first = propose(value=18)
+        assert (first["status"], first["decided_by"], first["approver"]["id"]) == ("approved", "policy", "person-nina")
+        ahead = decisions.preflight(tx, proposal(value=15, agent_id="agent-renewals"), {}, now)
+        second = propose(value=15, agent_id="agent-renewals")
+        assert (ahead["verdict"], second["status"]) == ("escalate", "pending")
+        assert ahead["reasons"] == second["reasons"] == [
+            "acme would reach 33 percent in 30 days, over the limit of 30. Already proposed by Pricing Agent (RevOps)"
+        ], second["reasons"]
+        assert [n["id"] for n in ahead["notify"]] == ["person-nina", "person-maya"]  # approver, then the other team's lead
+        assert ahead["context"]["exposure"]["decisions"] == [first["id"]]
+
+        # Pending counts towards the limit, rejected doesn't; other customers and old decisions don't either.
+        assert propose(value=1)["status"] == "pending"
+        assert propose(value=12, subject="other")["status"] == "approved"
+        assert propose(value=18, subject="other")["status"] == "approved"  # exactly 30
+        assert propose(value=0.1, subject="other")["status"] == "pending"
+        assert propose(value=20, subject="old", at=now - timedelta(days=31))["status"] == "approved"
+        assert propose(value=20, subject="old")["status"] == "approved"
+        third = propose(value=21, subject="third")
+        assert third["reasons"] == ["21 percent is over the limit of 20 per decision"], third["reasons"]
+        refused(NotApprover, decide, third, "approved", "person-maya")
+        assert decide(third, "rejected", "person-nina")["status"] == "rejected"
+        refused(Conflict, decide, third, "approved", "person-nina")
+        assert propose(value=20, subject="third")["status"] == "approved"
+
+        # Blocked: the agent can fix these, or nobody could approve.
+        for kwargs, reason in [
+            ({"value": 5, "evidence": ["win_loss_history"]}, "Missing evidence: competitor_quote"),
+            ({}, "The policy limits percent, so the decision must state its value"),
+            ({"value": 5, "subject": None}, "must name its subject"),
+            ({"kind": "grant", "confidence": 0.5}, "the policy finds nobody who can approve it"),
+        ]:
+            blocked = propose(**kwargs)
+            assert blocked["status"] == "blocked" and any(reason in x for x in blocked["reasons"]), blocked["reasons"]
+        assert propose("grant")["status"] == "approved"  # within the rules, so it needs no approver
+        refused(Conflict, decide, blocked, "approved", "person-daniel")
+
+        # Invalid proposals record nothing.
+        for kwargs in [{"agent_id": "agent-sre"}, {"outcome_id": "outcome-gdpr"}, {"evidence": ["tea_leaves"]}, {"invokes": ["nope"]}]:
+            refused(decisions.InvalidDecision, lambda: propose(value=5, subject="invalid", **kwargs))
+        refused(decisions.InvalidDecision, propose, "deletion", 5)  # has no value field
+        refused(ValueError, proposal, "discount", -20)
+
+        # An approver rule follows the owner links as they are now.
+        low = propose("deletion", confidence=0.5, subject="a1")
+        assert (low["status"], low["approver"]["id"]) == ("pending", "person-arjun")
+        registry.set_link(tx, "outcomes", "owner", "outcome-gdpr", "person-sam")
+        refused(NotApprover, decide, low, "approved", "person-arjun")
+
+        # An incident on the outcome holds approvals, not rejections, and stops automatic ones.
+        pending = decisions.pending_on(tx, ["outcome-gdpr"])
+        assert pending == [(low["id"], "Data deletion")], pending
+        incident, _ = open_incident(pg, {**routed, "failure": {"id": "check-decisions", "name": "x"}}, pending)
+        assert incident.events[-1].message == f"Paused decision {low['id']} (Data deletion)"
+        assert "Paused" in refused(Conflict, decide, low, "approved", "person-sam")
+        held = propose("deletion", subject="a2")
+        assert (held["status"], held["paused_by_incident"]) == ("pending", incident.id)
+        assert decide(held, "rejected", "person-sam")["status"] == "rejected"
+        resolve_manually(incident, "x", now)
+        pg.flush()
+        assert decide(low, "approved", "person-sam")["status"] == "approved"
+
+        # Policies that aren't gated only log. Going ahead on weak grounds is flagged for 30 days.
+        logged = propose("rollback", evidence=[], confidence=0.2)
+        assert (logged["status"], logged["reasons"]) == ("logged", [])
+        assert [g["node"]["name"].split(":")[0] for g in decisions.risky_approvals(tx, now)] == [low["id"], logged["id"]]
+        assert decisions.risky_approvals(tx, now + timedelta(days=31)) == []
+
+        # A retried request counts once. Old decisions keep the policy version that judged them.
+        a, created = decisions.propose(pg, tx, proposal(value=2, subject="retry", request_id="r1"), now)
+        b, again = decisions.propose(pg, tx, proposal(value=2, subject="retry", request_id="r1"), now)
+        assert (created, again, a["id"]) == (True, False, b["id"])
+        registry.set_policy_approver(tx, "policy-discount", "outcome_owner")
+        listed = {d["id"]: d for d in decisions.read(tx, {})}
+        assert (listed[a["id"]]["policy"]["version"], propose(value=1, subject="v2")["policy"]["version"]) == (1, 2)
+        assert listed[second["id"]]["approver"]["id"] == "person-maya"  # rerouted by the new rule
+
+        # Raw payloads stay out of the graph and the log.
+        propose(value=1, subject="blob", evidence=[{"kind": "win_loss_history", "payload": {"t": "SECRET"}}, "competitor_quote"])
+        pg.flush()
+        assert pg.scalar(text("SELECT payload->>'t' FROM evidence_blobs ORDER BY created_at DESC, blob_ref LIMIT 1")) == "SECRET"
+        assert not pg.scalar(text("SELECT count(*) FROM decision_events WHERE detail::text LIKE '%SECRET%'"))
+        pg.rollback()
+
     tx.rollback()
 # Incidents. Made-up failure ids avoid clashing with real open incidents.
 routed["failure"]["id"], unrouted["failure"]["id"] = "check-routed", "check-unrouted"
 with Session(engine) as session:
-    # Hide real decisions and incidents inside this transaction.
-    session.execute(text("DELETE FROM decisions"))
+    # Hide real incidents inside this transaction.
     session.execute(text("UPDATE incidents SET status = 'resolved'"))
 
     incident, created = open_incident(session, routed)
@@ -270,7 +378,7 @@ with Session(engine) as session:
     assert fallback.events[-1].message == "No escalation path. Paged owning team RevOps as fallback"
     assert refused(Conflict, approve, fallback, "person-maya", None, at(fallback, 1))
 
-    for change in ("UPDATE incident_events SET message = 'x'", "DELETE FROM incident_events"):
+    for change in ("UPDATE incident_events SET message = 'x'", "DELETE FROM incident_events", "DELETE FROM decision_events"):
         try:
             with session.begin_nested():
                 session.execute(text(change))
@@ -278,59 +386,6 @@ with Session(engine) as session:
             assert "append-only" in str(e), e
         else:
             raise AssertionError(f"timeline allowed: {change}")
-    # Decisions. Start again with only the sample ones and no active incident.
-    session.execute(text("UPDATE incidents SET status = 'resolved'"))
-    session.expire_all()
-    now = datetime.now(timezone.utc)
-    for id_, type_id, agent_id, confidence, evidence, approved_by in [
-        (1035, "discount", "agent-pricing", 0.81, ["win_loss_history", "competitor_quote"], "person-nina"),
-        (1037, "grant", "agent-access", 0.64, ["role_catalogue_match"], None),
-        (1039, "rollback", "agent-sre", 0.91, ["error_rate_graph", "deploy_diff"], None),
-        (1041, "deletion", "agent-privacy", 0.97, ["verified_identity", "request_record"], None),
-        (1042, "discount", "agent-pricing", 0.58, ["win_loss_history"], None),
-    ]:
-        session.add(Decision(
-            id=id_, type_id=type_id, agent_id=agent_id, summary="x", confidence=confidence, evidence=evidence,
-            status="approved" if approved_by else "pending", proposed_at=now,
-            decided_by=approved_by, decided_at=now if approved_by else None,
-        ))
-    session.flush()
-    by_id = {d.id: d for d in session.query(Decision)}
-    assert decisions.risky_approvals(session, types, now) == []
-
-    def decide(id_, verdict, person):
-        decisions.decide(session, types, by_id[id_], verdict, person, None, now)
-
-    def proposal(type_id, agent_id, evidence):
-        return decisions.propose(session, types, type_id, agent_id, "x", 0.9, evidence, now)
-
-    assert refused(NotApprover, decide, 1042, "approved", "person-maya")
-    assert refused(Conflict, decide, 1037, "approved", "person-daniel")  # policy has no approver
-    assert "Ravi Shah" in refused(NotApprover, decide, 1039, "approved", "person-lena")  # lead of the agent's team
-    decide(1039, "approved", "person-ravi")
-
-    # An incident on the same outcome pauses approval, not rejection, until it is resolved.
-    incident, _ = open_incident(session, routed)
-    assert [e.message for e in incident.events if e.kind == "paused"] == [
-        "Paused decision D-1041 (Data deletion)", "Paused decision D-1042 (Discount approval)",
-    ]
-    assert refused(Conflict, decide, 1042, "approved", "person-nina")
-    decide(1041, "rejected", "person-arjun")  # owner of the outcome
-    resolve_manually(incident, "Tom Weber", now)
-    session.flush()
-    decide(1042, "approved", "person-nina")
-    assert refused(Conflict, decide, 1042, "rejected", "person-nina")
-    session.flush()
-
-    # 0.58 confidence and no competitor quote: allowed, but flagged for 30 days.
-    risky = decisions.risky_approvals(session, types, now)
-    assert [g["node"]["name"][:6] for g in risky] == ["D-1042"], risky
-    assert decisions.risky_approvals(session, types, now + timedelta(days=31)) == []
-
-    assert proposal("rollback", "agent-sre", ["error_rate_graph"]).status == "pending"
-    refused(decisions.InvalidDecision, proposal, "nope", "agent-sre", [])
-    refused(decisions.InvalidDecision, proposal, "rollback", "agent-pricing", [])
-    refused(decisions.InvalidDecision, proposal, "rollback", "agent-sre", ["win_loss_history"])
     session.rollback()
 
 print("example org, gap rules, registry, incidents and decisions ok")

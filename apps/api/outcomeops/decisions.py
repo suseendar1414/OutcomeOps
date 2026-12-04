@@ -1,13 +1,21 @@
+"""Decisions proposed by agents: judged by their policy, recorded in the graph, logged in Postgres."""
 import json
 from datetime import timedelta
 from pathlib import Path
+from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from .incidents import Conflict, NotApprover
-from .models import Decision, Incident
+from .models import DecisionEvent, EvidenceBlob, Incident
 
-TYPES = (Path(__file__).parent / "cypher/decision_types.cypher").read_text()
+CYPHER = Path(__file__).parent / "cypher"
+CONTEXT = (CYPHER / "proposal_context.cypher").read_text()
+HISTORY = (CYPHER / "subject_history.cypher").read_text()
+DECISIONS = (CYPHER / "decisions.cypher").read_text()
+
+STATUS = {"allow": "approved", "escalate": "pending", "block": "blocked"}
+TOOK_EFFECT = ("approved", "pending", "logged")  # pending counts too, or two could slip through together
 RISKY_WINDOW = timedelta(days=30)
 
 
@@ -15,117 +23,266 @@ class InvalidDecision(Exception):
     """The proposal doesn't match what the graph allows."""
 
 
-def load_types(tx):
-    types = {row["id"]: row for row in tx.run(TYPES).data()}
-    for kind in types.values():
-        kind["rules"] = json.loads(kind["policy"].pop("rules")) if kind["policy"] else {}
-    return types
-
-
-def _type_of(decision, types):
-    return types.get(decision.type_id) or {  # type since removed from the graph
-        "id": decision.type_id, "name": decision.type_id,
-        "agents": [], "policy": None, "rules": {}, "evidence_kinds": [], "outcomes": [],
-    }
-
-
-def _agent(decision, kind):
-    return next((a for a in kind["agents"] if a["id"] == decision.agent_id), None)
-
-
-def _approver(decision, kind):
-    """Follow the policy's approver rule along the owner edges as they are now."""
-    rule = kind["policy"] and kind["policy"]["approver"]
-    if rule == "team_lead":
-        agent = _agent(decision, kind)
-        return agent and agent["lead"]
-    if rule == "outcome_owner":
-        # ponytail: first affected outcome, until decisions name the one they target
-        return kind["outcomes"][0]["owner"] if kind["outcomes"] else None
-    return kind["policy"] and kind["policy"]["person"]
-
-
-def _missing(decision, kind):
-    return [e for e in kind["rules"].get("required_evidence", []) if e not in decision.evidence]
-
-
-def _low_confidence(decision, kind):
-    return decision.confidence < kind["rules"].get("min_confidence", 0)
-
-
-def paused_types(session):
-    """Decision types on hold, mapped to the active incident that affects their outcome."""
+def paused_outcomes(session):
+    """Outcomes hit by an active incident, mapped to the oldest such incident."""
     active = session.scalars(select(Incident).where(Incident.status != "resolved").order_by(Incident.id.desc()))
-    return {d["id"]: i.id for i in active for o in i.snapshot["outcomes"] for d in o["decisions"]}
+    return {o["id"]: i.id for i in active for o in i.snapshot["outcomes"]}
 
 
-def propose(session, types, type_id, agent_id, summary, confidence, evidence, now):
-    kind = types.get(type_id)
-    if kind is None:
+def _approver(rule, person, lead, owner):
+    return {"team_lead": lead, "outcome_owner": owner}.get(rule, person)
+
+
+def _number(value):
+    return f"{value:.10g}"
+
+
+def evaluate(tx, p, paused, now):
+    """Judge a proposal. Returns (answer for the agent, details for recording it)."""
+    row = tx.run(CONTEXT, type=p.decision_type_id, agent=p.agent_id).single()
+    if row is None:
         raise InvalidDecision("Unknown decision type")
-    if agent_id not in [a["id"] for a in kind["agents"]]:
-        raise InvalidDecision(f"This agent does not propose: {kind['name']}")
-    unknown = set(evidence) - set(kind["evidence_kinds"])
+    kind, agent, policy = row["type"], row["agent"], row["policy"]
+    if agent is None:
+        raise InvalidDecision(f"This agent may not propose: {kind['name']}")
+    outcome = next((o for o in row["outcomes"] if o["id"] == p.outcome_id), None)
+    if p.outcome_id is None and len(row["outcomes"]) == 1:
+        outcome = row["outcomes"][0]
+    if outcome is None:
+        choices = ", ".join(o["id"] for o in row["outcomes"]) or "none configured"
+        raise InvalidDecision(f"Set outcome_id to an outcome that {kind['name']} affects: {choices}")
+    given = {e.kind for e in p.evidence}
+    unknown = given - set(kind["evidence_kinds"])
     if unknown:
         raise InvalidDecision(f"Unknown evidence for {kind['name']}: {', '.join(sorted(unknown))}")
-    decision = Decision(
-        type_id=type_id, agent_id=agent_id, summary=summary, confidence=confidence,
-        evidence=sorted(set(evidence)), status="pending", proposed_at=now,
-    )
-    session.add(decision)
-    session.flush()
-    return decision
+    if p.value is not None and kind["value_field"] is None:
+        raise InvalidDecision(f"{kind['name']} does not take a value")
 
+    rules = json.loads(policy["rules"]) if policy else {}
+    gated = policy is None or policy["gated"]
+    unit = kind["value_field"]
+    missing = [e for e in rules.get("required_evidence", []) if e not in given]
+    low = p.confidence < rules.get("min_confidence", 0)
+    cumulative, history, exposure = rules.get("cumulative"), [], None
+    block, escalate, notify = [], [], []
 
-def decide(session, types, decision, verdict, person_id, reason, now):
-    """Approve or reject. Only the policy's current approver may."""
-    approver = _approver(decision, _type_of(decision, types))
-    if decision.status != "pending":
-        raise Conflict(f"Decision is already {decision.status}")
-    if approver is None:
-        raise Conflict("Nobody can approve this: its policy has no approver")
-    if person_id != approver["id"]:
-        raise NotApprover(f"Only {approver['name']} can decide this")
-    # Rejecting is always safe; approving waits until the incident is over.
-    incident_id = paused_types(session).get(decision.type_id)
-    if verdict == "approved" and incident_id:
-        raise Conflict(f"Paused by incident {incident_id}")
-    decision.status = verdict
-    decision.decided_by = person_id
-    decision.decided_at = now
-    decision.reason = reason
+    if policy is None:
+        block.append(f"No policy governs {kind['name']}")
+    if gated:  # decisions under other policies are only logged, so skip the traversal
+        if p.subject:
+            history = tx.run(HISTORY, subject=p.subject.id).data()
+        if missing:
+            block.append(f"Missing evidence: {', '.join(missing)}")
+        if p.value is None and ("max_value" in rules or cumulative):
+            block.append(f"The policy limits {unit}, so the decision must state its value")
+        if cumulative and p.subject is None:
+            block.append("The policy limits the total per subject, so the decision must name its subject")
+        if low:
+            escalate.append(f"Confidence {_number(p.confidence)} is below the minimum of {_number(rules['min_confidence'])}")
+        if p.value is not None and p.value > rules.get("max_value", p.value):
+            escalate.append(f"{_number(p.value)} {unit} is over the limit of {_number(rules['max_value'])} per decision")
+        if cumulative and p.value is not None and p.subject:
+            since = now - timedelta(days=cumulative["window_days"])
+            counted = [
+                h for h in history
+                if h["type_id"] == kind["id"] and h["decision"]["status"] in TOOK_EFFECT
+                and h["decision"]["value"] is not None and h["decision"]["proposed_at"].to_native() > since
+            ]
+            before = round(sum(h["decision"]["value"] for h in counted), 6)
+            total = round(before + p.value, 6)
+            exposure = {
+                "before": before, "after": total, "limit": cumulative["max_total"],
+                "window_days": cumulative["window_days"], "decisions": [h["decision"]["id"] for h in counted],
+            }
+            if total > cumulative["max_total"]:
+                who = ", ".join(sorted({f"{h['agent_name']} ({h['team'] or 'no team'})" for h in counted}))
+                escalate.append(
+                    f"{p.subject.external_id} would reach {_number(total)} {unit} in {cumulative['window_days']} days, "
+                    f"over the limit of {_number(cumulative['max_total'])}" + (f". Already proposed by {who}" if who else "")
+                )
+                notify += [h["lead"] for h in counted if h["lead"] and h["agent_id"] != agent["id"]]
+        if outcome["id"] in paused:
+            escalate.append(f"On hold: incident {paused[outcome['id']]} affects {outcome['name']}")
 
+    approver = policy and _approver(policy["approver"], policy["person"], agent["lead"], outcome["owner"])
+    if escalate and not approver:
+        block.append("It needs approval, and the policy finds nobody who can approve it")
+    verdict = "block" if block else "escalate" if escalate else "allow"
+    if verdict == "escalate":
+        notify.insert(0, approver)
+    elif verdict == "block" and outcome["owner"]:
+        notify.append(outcome["owner"])
 
-def risky_approvals(session, types, now):
-    """Recent approvals with low confidence or missing evidence, in the same shape as graph gaps."""
-    recent = select(Decision).where(Decision.status == "approved", Decision.decided_at > now - RISKY_WINDOW)
-    gaps = []
-    for d in session.scalars(recent.order_by(Decision.id)):
-        kind = _type_of(d, types)
-        if _low_confidence(d, kind) or _missing(d, kind):
-            gaps.append({
-                "rule": "risky_approval",
-                "name": "Decision approved with low confidence or missing evidence",
-                "severity": "medium",
-                "fix": "Review this approval with the policy's approver",
-                "node": {"id": d.type_id, "type": "DecisionType", "name": f"D-{d.id}: {d.summary}"},
-            })
-    return gaps
-
-
-def to_dict(decision, types, paused):
-    kind = _type_of(decision, types)
-    fields = [
-        "id", "agent_id", "summary", "confidence", "status", "proposed_at", "decided_by", "decided_at", "reason",
-    ]
-    return {
-        **{f: getattr(decision, f) for f in fields},
-        "type": {"id": kind["id"], "name": kind["name"]},
-        "agent_name": (_agent(decision, kind) or {"name": decision.agent_id})["name"],
-        "policy": kind["policy"] and {k: kind["policy"][k] for k in ("id", "name", "version")},
-        "approver": _approver(decision, kind),
-        "low_confidence": _low_confidence(decision, kind),
-        "evidence": decision.evidence,
-        "missing_evidence": _missing(decision, kind),
-        "paused_by_incident": paused.get(decision.type_id) if decision.status == "pending" else None,
+    answer = {
+        "verdict": verdict,
+        "reasons": block + escalate,
+        "gated": gated,
+        "policy": policy and {k: policy[k] for k in ("id", "name", "version")},
+        "approver": approver if verdict == "escalate" else None,
+        "notify": list({n["id"]: n for n in notify}.values()),
+        "context": {
+            "outcome": outcome,
+            "exposure": exposure,
+            "prior_decisions": [
+                {
+                    **h["decision"], "proposed_at": h["decision"]["proposed_at"].to_native(),
+                    "type": h["type_name"], "agent": h["agent_name"],
+                }
+                for h in history[:10]
+            ],
+        },
     }
+    return answer, {
+        "status": STATUS[verdict] if gated else "logged",
+        "missing_evidence": missing,
+        "low_confidence": low,
+        "version_id": policy and policy["version_id"],
+        "policy_version": policy and policy["version"],
+        "outcome_id": outcome["id"],
+    }
+
+
+def preflight(tx, proposal, paused, now):
+    return evaluate(tx, proposal, paused, now)[0]
+
+
+def propose(session, tx, p, now):
+    """Judge and record a decision. Returns (decision, created); a retried request_id creates nothing."""
+    request_key = p.request_id and f"{p.agent_id}:{p.request_id}"
+    if p.subject:
+        # Write-lock the subject, so its decisions are judged one at a time and can't jointly pass a limit.
+        tx.run(
+            "MERGE (s:Subject {id: $id}) ON CREATE SET s.kind = $kind, s.external_id = $external SET s.id = s.id",
+            id=p.subject.id, kind=p.subject.kind.lower(), external=p.subject.external_id,
+        ).consume()
+    if request_key:
+        earlier = tx.run("MATCH (x:Decision {request_key: $key}) RETURN x.id AS id", key=request_key).single()
+        if earlier:
+            return read(tx, paused_outcomes(session), earlier["id"])[0], False
+
+    paused = paused_outcomes(session)
+    answer, record = evaluate(tx, p, paused, now)
+    number = session.scalar(text("SELECT nextval('decision_numbers')"))
+    decision_id, status = f"D-{number}", record["status"]
+    decided = status != "pending"
+    tx.run(
+        "MATCH (a:Agent {id: $agent}), (d:DecisionType {id: $type}), (o:Outcome {id: $outcome}) "
+        "CREATE (a)-[:PROPOSES]->(x:Decision)-[:OF_TYPE]->(d), (x)-[:TARGETS_OUTCOME]->(o) SET x = $props",
+        agent=p.agent_id, type=p.decision_type_id, outcome=record["outcome_id"],
+        props={
+            "id": decision_id, "number": number, "request_key": request_key, "summary": p.summary, "value": p.value,
+            "confidence": p.confidence, "status": status, "reasons": answer["reasons"],
+            "policy_version": record["policy_version"], "evidence": sorted({e.kind for e in p.evidence}),
+            "missing_evidence": record["missing_evidence"], "low_confidence": record["low_confidence"],
+            "proposed_at": now, "decided_at": now if decided else None, "decided_by": "policy" if decided else None,
+        },
+    ).consume()
+
+    def link(rel, label, ids):
+        made = tx.run(
+            f"MATCH (x:Decision {{id: $id}}), (t:{label}) WHERE t.id IN $ids CREATE (x)-[:{rel}]->(t) RETURN t.id",
+            id=decision_id, ids=ids,
+        ).value()
+        if len(made) != len(set(ids)):
+            raise InvalidDecision(f"Unknown {label}: {', '.join(sorted(set(ids) - set(made)))}")
+
+    link("EVALUATED_BY", "PolicyVersion", [record["version_id"]] if record["version_id"] else [])
+    link("ON_SUBJECT", "Subject", [p.subject.id] if p.subject else [])
+    link("INVOKES", "Dependency", p.invokes)
+    for e in p.evidence:
+        blob_ref = None
+        if e.payload is not None:
+            blob_ref = uuid4().hex
+            session.add(EvidenceBlob(blob_ref=blob_ref, created_at=now, payload=e.payload))
+        tx.run(
+            "MATCH (x:Decision {id: $id}) CREATE (x)-[:CITES_EVIDENCE]->"
+            "(:Evidence {id: $evidence, kind: $kind, summary: $summary, blob_ref: $blob})",
+            id=decision_id, evidence=uuid4().hex, kind=e.kind, summary=e.summary, blob=blob_ref,
+        ).consume()
+
+    proposal = p.model_dump(mode="json", exclude={"type": True, "evidence": {"__all__": {"payload"}}})
+    _log(session, decision_id, now, status, p.agent_id, {
+        "proposal": proposal, "verdict": answer["verdict"], "reasons": answer["reasons"], "policy": answer["policy"],
+        "exposure": answer["context"]["exposure"],
+    })
+    return {**read(tx, paused, decision_id)[0], "verdict": answer["verdict"], "notify": answer["notify"]}, True
+
+
+def _log(session, decision_id, at, kind, actor, detail):
+    session.add(DecisionEvent(decision_id=decision_id, at=at, kind=kind, actor=actor, detail=detail))
+
+
+def decide(session, tx, decision_id, verdict, person_id, reason, now):
+    """Approve or reject a pending decision. None if it doesn't exist."""
+    tx.run("MATCH (x:Decision {id: $id}) SET x.id = x.id", id=decision_id).consume()  # lock it
+    paused = paused_outcomes(session)
+    found = read(tx, paused, decision_id)
+    if not found:
+        return None
+    [decision] = found
+    if decision["status"] != "pending":
+        raise Conflict(f"Decision is already {decision['status']}")
+    if decision["approver"] is None:
+        raise Conflict("The policy finds nobody who can approve this")
+    if person_id != decision["approver"]["id"]:
+        raise NotApprover(f"Only {decision['approver']['name']} can decide this")
+    # Rejecting is always safe; approving waits until the incident is over.
+    if verdict == "approved" and decision["paused_by_incident"]:
+        raise Conflict(f"Paused by incident {decision['paused_by_incident']}")
+    tx.run(
+        "MATCH (x:Decision {id: $id}), (p:Person {id: $person}) "
+        "SET x.status = $status, x.decided_by = $person, x.decided_at = $now, x.reason = $reason "
+        "FOREACH (_ IN CASE $status WHEN 'approved' THEN [1] ELSE [] END | CREATE (x)-[:APPROVED_BY]->(p))",
+        id=decision_id, person=person_id, status=verdict, now=now, reason=reason,
+    ).consume()
+    _log(session, decision_id, now, verdict, person_id, {"reason": reason})
+    return read(tx, paused, decision_id)[0]
+
+
+def read(tx, paused, decision_id=None):
+    """Decisions as the API shows them: one, or pending ones and the newest others."""
+    result = []
+    for row in tx.run(DECISIONS, id=decision_id):
+        x, agent, outcome = dict(row["decision"]), row["agent"], row["outcome"]
+        pending = x["status"] == "pending"
+        result.append({
+            **{k: x.get(k) for k in (
+                "id", "summary", "value", "confidence", "low_confidence", "evidence", "missing_evidence",
+                "status", "reasons", "decided_by", "reason",
+            )},
+            "proposed_at": x["proposed_at"].to_native(),
+            "decided_at": x["decided_at"].to_native() if x.get("decided_at") else None,
+            "type": row["type"],
+            "agent_id": agent["id"],
+            "agent_name": agent["name"],
+            "outcome": {"id": outcome["id"], "name": outcome["name"]},
+            "subject": row["subject"],
+            "policy": row["policy"],
+            "approver": _approver(row["approver_rule"], row["approver_person"], agent["lead"], outcome["owner"]),
+            "paused_by_incident": paused.get(outcome["id"]) if pending else None,
+        })
+    return result
+
+
+def pending_on(tx, outcome_ids):
+    """[(id, type name)] of pending decisions that target any of these outcomes."""
+    return [tuple(row) for row in tx.run(
+        "MATCH (o:Outcome)<-[:TARGETS_OUTCOME]-(x:Decision {status: 'pending'})-[:OF_TYPE]->(d) WHERE o.id IN $ids "
+        "RETURN x.id, d.name ORDER BY x.number", ids=outcome_ids,
+    ).values()]
+
+
+def risky_approvals(tx, now):
+    """Recent decisions that went ahead on low confidence or missing evidence, in the shape of graph gaps."""
+    rows = tx.run(
+        "MATCH (x:Decision)-[:OF_TYPE]->(d) WHERE x.status IN ['approved', 'logged'] AND x.decided_at > $since "
+        "AND (x.low_confidence OR size(x.missing_evidence) > 0) "
+        "RETURN d.id AS type_id, x.id + ': ' + x.summary AS name ORDER BY x.number", since=now - RISKY_WINDOW,
+    )
+    return [{
+        "rule": "risky_approval",
+        "name": "Decision went ahead with low confidence or missing evidence",
+        "severity": "medium",
+        "fix": "Review this decision with the policy's approver",
+        "node": {"id": row["type_id"], "type": "DecisionType", "name": row["name"]},
+    } for row in rows]

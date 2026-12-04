@@ -7,7 +7,7 @@ export type Step = Ref & { type: 'Team' | 'Person'; title: string | null; level:
 export type Snapshot = {
   failure: Ref
   source: Ref & { type: 'Dependency' | 'Agent' }
-  outcomes: (Ref & { criticality: string; sla_min: number | null; owner: Person | null; decisions: Ref[] })[]
+  outcomes: (Ref & { criticality: string; sla_min: number | null; owner: Person | null })[]
   responder: (Ref & { type: 'Team' | 'Person' }) | null
   route: Step[]
   route_from: 'failure' | 'outcome' | 'owning_team' | null
@@ -35,9 +35,12 @@ export type Incident = IncidentSummary & {
 export type Gap = { rule: string; name: string; severity: 'high' | 'medium' | 'low'; fix: string; node: Ref & { type: string } }
 
 export type Decision = {
-  id: number
-  type: Ref
+  id: string
+  type: Ref & { value_field: string | null }
   agent_name: string
+  outcome: Ref
+  subject: { id: string; kind: string; external_id: string } | null
+  value: number | null
   policy: (Ref & { version: number }) | null
   approver: Person | null
   summary: string
@@ -45,7 +48,9 @@ export type Decision = {
   low_confidence: boolean
   evidence: string[]
   missing_evidence: string[]
-  status: 'pending' | 'approved' | 'rejected'
+  status: 'pending' | 'approved' | 'rejected' | 'blocked' | 'logged'
+  reasons: string[]
+  decided_by: string | null
   paused_by_incident: number | null
 }
 
@@ -98,6 +103,15 @@ export const importOrg = (yaml: string, actAs: string) =>
     headers: { 'Content-Type': 'application/yaml', ...(actAs && { 'X-Act-As': actAs }) },
     body: yaml,
   })
+
+/** Load the bundled example the way any org would: one import, then one event per decision. */
+export async function loadExample(actAs: string) {
+  const example = await fetch('/api/import/example')
+  if (!example.ok) throw new Error('Could not read the example org')
+  const result = await importOrg(await example.text(), actAs)
+  for (const decision of await request<unknown[]>('/import/example-decisions')) await post('/events', decision)
+  return result
+}
 
 // Server time minus browser time. On the demo clock, one second of drift is a whole minute.
 export let clockOffset = 0

@@ -279,8 +279,8 @@ function BlastRadius({ incident: i }: { incident: Incident }) {
   const { data: decisions = [] } = useDecisions()
   const { outcomes, source } = i.snapshot
   const resolved = i.status === 'resolved'
-  const affected = new Set(outcomes.flatMap((o) => o.decisions.map((d) => d.id)))
-  const paused = resolved ? [] : decisions.filter((d) => d.status === 'pending' && affected.has(d.type.id))
+  const affected = new Set(outcomes.map((o) => o.id))
+  const paused = resolved ? [] : decisions.filter((d) => d.status === 'pending' && affected.has(d.outcome.id))
   const owners = new Set(outcomes.map((o) => o.owner?.id).filter(Boolean)).size
   const row = 'flex items-center justify-between gap-2.5 rounded-xl border border-line px-3 py-2.5'
 
@@ -303,7 +303,7 @@ function BlastRadius({ incident: i }: { incident: Incident }) {
         {paused.map((d) => (
           <li key={d.id} className={row}>
             <span>
-              Decision D-{d.id}: {d.summary}
+              Decision {d.id}: {d.summary}
             </span>
             <Pill tone="warn">Paused</Pill>
           </li>

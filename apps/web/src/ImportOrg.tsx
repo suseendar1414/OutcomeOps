@@ -1,16 +1,11 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { importOrg } from './api'
+import { importOrg, loadExample } from './api'
 import { Button, ErrorNote } from './ui'
 
 export function ImportOrg({ actAs, offerExample }: { actAs: string; offerExample?: boolean }) {
   const client = useQueryClient()
   const load = useMutation({
-    mutationFn: async (file: Blob | null) => {
-      if (file) return importOrg(await file.text(), actAs)
-      const example = await fetch('/api/import/example')
-      if (!example.ok) throw new Error('Could not read the example org')
-      return importOrg(await example.text(), actAs)
-    },
+    mutationFn: async (file: Blob | null) => (file ? importOrg(await file.text(), actAs) : loadExample(actAs)),
     onSuccess: () => client.invalidateQueries(),
   })
 

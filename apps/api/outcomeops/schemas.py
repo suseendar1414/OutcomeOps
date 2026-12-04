@@ -1,7 +1,7 @@
 """What the registry accepts. The YAML import uses the same shapes, plus an id."""
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, JsonValue, StringConstraints
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 Id = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$", max_length=100)]
@@ -143,3 +143,38 @@ class OrgFile(Strict):
     decision_types: list[DecisionTypeItem] = []
     policies: list[PolicyItem] = []
     failure_modes: list[FailureModeItem] = []
+
+
+class Subject(Strict):
+    """What a decision acts on: an account, an employee, an order, a service..."""
+
+    kind: Name
+    external_id: Name
+
+    @property
+    def id(self):
+        return f"{self.kind.lower()}:{self.external_id}"
+
+
+class Evidence(Strict):
+    kind: EvidenceKind
+    summary: str | None = Field(None, max_length=2000)
+    payload: JsonValue = None  # kept in Postgres: transcripts, large JSON
+
+
+def _evidence(value):
+    return {"kind": value} if isinstance(value, str) else value
+
+
+class Proposal(Strict):
+    decision_type_id: str
+    agent_id: str
+    summary: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+    confidence: float = Field(ge=0, le=1)
+    outcome_id: str | None = None  # needed only if the decision type affects several
+    subject: Subject | None = None
+    # Not negative: a "-20" would make room under a cumulative limit.
+    value: float | None = Field(None, ge=0, allow_inf_nan=False)
+    evidence: list[Annotated[Evidence, BeforeValidator(_evidence)]] = Field([], max_length=50)
+    invokes: list[str] = Field([], max_length=50)  # dependencies it will use
+    request_id: Name | None = None  # send the same one when retrying, so it counts once

@@ -15,6 +15,7 @@ people:
   - { id: person-priya, name: Priya Nair, title: IT Duty Manager }
   - { id: person-daniel, name: Daniel Kim, title: Head of IT }
   - { id: person-sam, name: Sam Okafor, title: Head of People Ops }
+  - { id: person-omar, name: Omar Farouk, title: Head of Customer Success }
 
 teams:
   - { id: team-revops, name: RevOps, lead: person-maya }
@@ -23,6 +24,7 @@ teams:
   - { id: team-data, name: Data, lead: person-tom }
   - { id: team-it, name: IT Operations, lead: person-daniel }
   - { id: team-people, name: People Ops, lead: person-sam }
+  - { id: team-success, name: Customer Success, lead: person-omar }
 
 dependencies:
   - { id: dep-crm, name: CRM, kind: vendor, team: team-revops }
@@ -61,6 +63,7 @@ outcomes:
 
 agents:
   - { id: agent-pricing, name: Pricing Agent, team: team-revops }
+  - { id: agent-renewals, name: Renewals Agent, team: team-success }
   - { id: agent-privacy, name: Privacy Agent, team: team-privacy }
   - { id: agent-sre, name: SRE Agent, team: team-platform }
   - { id: agent-access, name: Access Agent } # GAP: no owning team
@@ -71,7 +74,7 @@ decision_types:
     name: Discount approval
     value_field: percent
     evidence_kinds: [win_loss_history, competitor_quote]
-    agents: [agent-pricing]
+    agents: [agent-pricing, agent-renewals] # two teams, one limit per customer
     outcomes: [outcome-deal]
   - id: deletion
     name: Data deletion

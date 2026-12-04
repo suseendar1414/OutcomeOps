@@ -6,7 +6,7 @@ export function Decisions({ actAs }: { actAs: string }) {
   const client = useQueryClient()
   const { data, error } = useDecisions()
   const decide = useMutation({
-    mutationFn: ({ id, action }: { id: number; action: 'approve' | 'reject' }) =>
+    mutationFn: ({ id, action }: { id: string; action: 'approve' | 'reject' }) =>
       post(`/decisions/${id}/${action}`, undefined, actAs),
     onSettled: () => {
       client.invalidateQueries({ queryKey: ['decisions'] })
@@ -21,7 +21,7 @@ export function Decisions({ actAs }: { actAs: string }) {
       d.low_confidence && `confidence is only ${d.confidence.toFixed(2)}`,
       d.missing_evidence.length > 0 && `missing evidence: ${d.missing_evidence.map(words).join(', ')}`,
     ].filter(Boolean)
-    if (concerns.length && !confirm(`D-${d.id}: ${concerns.join('; ')}. Approve anyway? It will be listed as a gap.`)) return
+    if (concerns.length && !confirm(`${d.id}: ${concerns.join('; ')}. Approve anyway? It will be listed as a gap.`)) return
     decide.mutate({ id: d.id, action: 'approve' })
   }
 
@@ -33,7 +33,7 @@ export function Decisions({ actAs }: { actAs: string }) {
           : `${pending} AI decision${pending === 1 ? ' is' : 's are'} waiting on a human`}
       </h1>
       <p className="mt-1.5 mb-6 text-muted">
-        Each decision shows the policy it rests on, the evidence attached and the agent's confidence.
+        Decisions within their policy go ahead on their own. The rest wait for an approver, or are blocked until the agent fixes them.
       </p>
       <ErrorNote error={decide.error} />
       <div className="mt-2 overflow-x-auto rounded-xl border border-line p-2">
@@ -50,11 +50,24 @@ export function Decisions({ actAs }: { actAs: string }) {
           <tbody className="divide-y divide-line">
             {data.map((d) => (
               <tr key={d.id} className="align-top">
-                <td className="p-2 whitespace-nowrap">D-{d.id}</td>
+                <td className="p-2 whitespace-nowrap">{d.id}</td>
                 <td className="p-2">
                   <b>{d.type.name}</b>
                   <br />
                   <span className="text-muted">{d.summary}</span>
+                  {d.subject && (
+                    <div className="text-muted">
+                      {d.subject.kind}: {d.subject.external_id}
+                      {d.value !== null && ` · ${d.value} ${d.type.value_field ?? ''}`}
+                    </div>
+                  )}
+                  {d.reasons.length > 0 && (
+                    <ul className={`mt-1 font-semibold ${d.status === 'blocked' ? 'text-bad' : 'text-warn'}`}>
+                      {d.reasons.map((r) => (
+                        <li key={r}>{r}</li>
+                      ))}
+                    </ul>
+                  )}
                 </td>
                 <td className="p-2">{d.agent_name}</td>
                 <td className="p-2">{d.policy ? `${d.policy.name} v${d.policy.version}` : <Pill tone="bad">None</Pill>}</td>
@@ -88,7 +101,7 @@ export function Decisions({ actAs }: { actAs: string }) {
                       <Button
                         disabled={decide.isPending}
                         onClick={() =>
-                          confirm(`Reject D-${d.id}? This can't be undone.`) && decide.mutate({ id: d.id, action: 'reject' })
+                          confirm(`Reject ${d.id}? This can't be undone.`) && decide.mutate({ id: d.id, action: 'reject' })
                         }
                       >
                         Reject
@@ -120,7 +133,11 @@ const Status = ({ decision: d }: { decision: Decision }) =>
   ) : d.status === 'pending' ? (
     <Pill tone="warn">Pending</Pill>
   ) : d.status === 'approved' ? (
-    <Pill tone="good">Approved</Pill>
+    <Pill tone="good">{d.decided_by === 'policy' ? 'Approved by policy' : 'Approved'}</Pill>
+  ) : d.status === 'blocked' ? (
+    <Pill tone="bad">Blocked</Pill>
+  ) : d.status === 'logged' ? (
+    <Pill tone="neutral">Logged only</Pill>
   ) : (
     <Pill tone="neutral">Rejected</Pill>
   )

@@ -14,12 +14,12 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from . import decisions, registry, schemas
-from .db import engine, graph
+from .db import engine, graph, write_both
 from .gaps import order, scan
 from .incidents import (
     DEMO_CLOCK, Conflict, NotApprover, approve, open_incident, resolve, resolve_manually, summary, tick, to_dict,
 )
-from .models import Decision, GraphChange, Incident
+from .models import GraphChange, Incident
 
 log = logging.getLogger("uvicorn.error")
 
@@ -94,20 +94,14 @@ def get_graph():
         return session.execute_read(_read_graph)
 
 
-def _decision_types():
-    with graph.session() as session:
-        return session.execute_read(decisions.load_types)
-
-
 @app.get("/gaps")
 def get_gaps():
     with graph.session() as session:
         result = session.execute_read(scan)
+        risky = session.execute_read(decisions.risky_approvals, datetime.now(timezone.utc))
     # Risky approvals are listed but don't count towards coverage: they are history, not
     # structure, and a growing pile of good approvals would otherwise inflate the score.
-    with Session(engine) as session:
-        result["gaps"] += decisions.risky_approvals(session, _decision_types(), datetime.now(timezone.utc))
-    result["gaps"].sort(key=order)
+    result["gaps"] = sorted(result["gaps"] + risky, key=order)
     return result
 
 
@@ -116,32 +110,39 @@ class FailureEvent(BaseModel):
     failure_mode_id: str
 
 
-class DecisionEvent(BaseModel):
+class DecisionEvent(schemas.Proposal):
     type: Literal["decision"]
-    decision_type_id: str
-    agent_id: str
-    summary: str = Field(min_length=1, max_length=500)
-    confidence: float = Field(ge=0, le=1, allow_inf_nan=False)
-    evidence: list[str] = []
+
+
+@app.post("/decisions/preflight")
+def preflight(proposal: schemas.Proposal):
+    """May this agent do this? Says allow, escalate or block, why, and who to notify. Records nothing.
+
+    It reserves nothing either: POST /events judges the decision again when it is submitted.
+    """
+    with Session(engine) as session:
+        paused = decisions.paused_outcomes(session)
+    with graph.session() as session:
+        return session.execute_read(decisions.preflight, proposal, paused, datetime.now(timezone.utc))
 
 
 @app.post("/events", status_code=201)
 def post_event(event: Annotated[FailureEvent | DecisionEvent, Field(discriminator="type")], response: Response):
     if event.type == "decision":
-        types = _decision_types()
-        with Session(engine) as session, session.begin():
-            decision = decisions.propose(
-                session, types, event.decision_type_id, event.agent_id, event.summary,
-                event.confidence, event.evidence, datetime.now(timezone.utc),
-            )
-            return decisions.to_dict(decision, types, decisions.paused_types(session))
+        decision, created = write_both(
+            lambda session, tx: decisions.propose(session, tx, event, datetime.now(timezone.utc))
+        )
+        if not created:
+            response.status_code = 200
+        return decision
 
     with graph.session() as session:
         answers = session.execute_read(resolve, event.failure_mode_id)
-    if answers is None:
-        raise HTTPException(404, "Unknown failure mode")
+        if answers is None:
+            raise HTTPException(404, "Unknown failure mode")
+        pending = session.execute_read(decisions.pending_on, [o["id"] for o in answers["outcomes"]])
     with Session(engine) as session, session.begin():
-        incident, created = open_incident(session, answers)
+        incident, created = open_incident(session, answers, pending)
         if not created:
             response.status_code = 200
         return to_dict(incident)
@@ -258,25 +259,22 @@ def resolve_incident(incident_id: int, act_as: ActAs):
 
 @app.get("/decisions")
 def list_decisions():
-    types = _decision_types()
+    """Pending decisions and the newest others, 200 at most."""
     with Session(engine) as session:
-        paused = decisions.paused_types(session)
-        rows = session.scalars(select(Decision).order_by(Decision.id.desc()))
-        return [decisions.to_dict(d, types, paused) for d in rows]
+        paused = decisions.paused_outcomes(session)
+    with graph.session() as session:
+        return session.execute_read(decisions.read, paused)
 
 
 @app.post("/decisions/{decision_id}/{action}")
-def decide(decision_id: int, action: Literal["approve", "reject"], act_as: ActAs, body: ReasonBody | None = None):
-    types = _decision_types()
-    with Session(engine) as session, session.begin():
-        decision = session.get(Decision, decision_id, with_for_update=True)
-        if decision is None:
-            raise HTTPException(404, "Unknown decision")
-        verdict = {"approve": "approved", "reject": "rejected"}[action]
-        decisions.decide(
-            session, types, decision, verdict, act_as, body and body.reason, datetime.now(timezone.utc)
-        )
-        return decisions.to_dict(decision, types, decisions.paused_types(session))
+def decide(decision_id: str, action: Literal["approve", "reject"], act_as: ActAs, body: ReasonBody | None = None):
+    verdict = {"approve": "approved", "reject": "rejected"}[action]
+    decision = write_both(lambda session, tx: decisions.decide(
+        session, tx, decision_id, verdict, act_as, body and body.reason, datetime.now(timezone.utc)
+    ))
+    if decision is None:
+        raise HTTPException(404, "Unknown decision")
+    return decision
 
 
 def _actor(act_as):
@@ -291,20 +289,20 @@ def _actor(act_as):
 def _change_graph(act_as, change):
     """Run change(tx), which returns [(id, field, before, after)], and log it. All or nothing."""
     actor = _actor(act_as)
-    with Session(engine) as session, session.begin():
-        with graph.session() as graph_session, graph_session.begin_transaction() as tx:
-            changes = change(tx)
-            problems = registry.problems(tx)
-            if problems:
-                raise registry.Invalid(*problems)
-            now = datetime.now(timezone.utc)
-            session.add_all(
-                GraphChange(at=now, changed_by=actor, node_id=node_id, field=field, before=before, after=after)
-                for node_id, field, before, after in changes
-            )
-            session.flush()
-            tx.commit()
-    return changes
+
+    def run(session, tx):
+        changes = change(tx)
+        problems = registry.problems(tx)
+        if problems:
+            raise registry.Invalid(*problems)
+        now = datetime.now(timezone.utc)
+        session.add_all(
+            GraphChange(at=now, changed_by=actor, node_id=node_id, field=field, before=before, after=after)
+            for node_id, field, before, after in changes
+        )
+        return changes
+
+    return write_both(run)
 
 
 # Registry edits work without X-Act-As until the first person exists.
@@ -315,6 +313,12 @@ EXAMPLE_ORG = Path(__file__).with_name("example_org.yaml")
 @app.get("/import/example")
 def example_org():
     return FileResponse(EXAMPLE_ORG, media_type="application/yaml")
+
+
+@app.get("/import/example-decisions")
+def example_decisions():
+    """Decisions for the example org. Send each one to POST /events."""
+    return FileResponse(EXAMPLE_ORG.with_name("example_decisions.json"), media_type="application/json")
 
 
 @app.post("/import")
