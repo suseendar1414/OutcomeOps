@@ -48,7 +48,7 @@ export type Decision = {
   paused_by_incident: number | null
 }
 
-export type GraphNode = Ref & { type: string; title?: string; criticality?: string; sla_min?: number }
+export type GraphNode = Ref & { type: string; title?: string; criticality?: string; sla_min?: number; duration_min?: number }
 export type GraphEdge = { source: string; target: string; type: string; level?: number; after_min?: number }
 export type Graph = { nodes: GraphNode[]; edges: GraphEdge[] }
 
@@ -62,7 +62,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json()
 }
 
-const send = <T>(method: string, path: string, body?: unknown, actAs?: string) =>
+export const send = <T>(method: string, path: string, body?: unknown, actAs?: string) =>
   request<T>(path, {
     method,
     headers: { 'Content-Type': 'application/json', ...(actAs && { 'X-Act-As': actAs }) },
@@ -70,7 +70,6 @@ const send = <T>(method: string, path: string, body?: unknown, actAs?: string) =
   })
 
 export const post = <T>(path: string, body?: unknown, actAs?: string) => send<T>('POST', path, body, actAs)
-export const put = (path: string, body: unknown, actAs: string) => send('PUT', path, body, actAs)
 
 // Server time minus browser time. On the demo clock, one second of drift is a whole minute.
 export let clockOffset = 0

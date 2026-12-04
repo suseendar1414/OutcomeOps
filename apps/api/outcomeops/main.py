@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
@@ -328,3 +328,68 @@ def put_link(kind: str, node_id: str, link: str, body: LinkBody, act_as: ActAs):
     if (kind, link) not in registry.LINKS:
         raise HTTPException(404, "Not Found")
     return _change_graph(act_as, node_id, link, registry.set_link, kind, link, node_id, body.target_id)
+
+
+Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+
+
+class NamedBody(BaseModel):
+    name: Name
+
+
+class PersonBody(NamedBody):
+    title: Name
+    team: str
+
+
+class OutcomeBody(NamedBody):
+    criticality: Literal["P1", "P2", "P3", "P4"]
+    sla_min: int = Field(ge=1, le=100_000)
+    owner: str
+    dependencies: list[str] = []
+
+
+class OwnedBody(NamedBody):
+    team: str | None = None
+
+
+class PolicyBody(NamedBody):
+    approver: str | None = None
+
+
+class DecisionTypeBody(NamedBody):
+    agent: str
+    policy: str | None = None
+    outcomes: list[str] = []
+    evidence: list[str] = []
+
+
+class FailureModeBody(NamedBody):
+    source: str
+
+
+def _add_registry_routes(kind, body_type):
+    @app.post(f"/{kind}", status_code=201, name=f"Add to {kind}")
+    def create(body: body_type, act_as: ActAs):
+        node_id = registry.new_id(kind)
+        _change_graph(act_as, node_id, "created", registry.save, kind, node_id, body.model_dump(), True)
+        return {"id": node_id}
+
+    @app.put(f"/{kind}/{{node_id}}", name=f"Edit {kind}")
+    def edit(node_id: str, body: body_type, act_as: ActAs):
+        _change_graph(act_as, node_id, "edited", registry.save, kind, node_id, body.model_dump())
+        return {"id": node_id}
+
+
+for _kind, _body in {
+    "teams": NamedBody,
+    "people": PersonBody,
+    "outcomes": OutcomeBody,
+    "dependencies": OwnedBody,
+    "agents": OwnedBody,
+    "policies": PolicyBody,
+    "evidence-types": NamedBody,
+    "decision-types": DecisionTypeBody,
+    "failure-modes": FailureModeBody,
+}.items():
+    _add_registry_routes(_kind, _body)

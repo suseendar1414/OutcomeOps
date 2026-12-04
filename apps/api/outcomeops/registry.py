@@ -93,3 +93,67 @@ def set_playbook(tx, failure_mode_id, name, duration_min, approver_id):
     if not after:
         raise NotFound(f"Unknown Person: {approver_id}")
     return before, after
+
+
+# url kind -> (label, {link field: (relationship, target labels, points at target?)}).
+# Everything else in the request body is a plain property.
+KINDS = {
+    "teams": ("Team", {}),
+    "people": ("Person", {"team": ("MEMBER_OF", "Team", True)}),
+    "outcomes": ("Outcome", {
+        "owner": ("ACCOUNTABLE_TO", "Person", True),
+        "dependencies": ("DEPENDS_ON", "Dependency", True),
+    }),
+    "dependencies": ("Dependency", {"team": ("OWNED_BY", "Team", True)}),
+    "agents": ("Agent", {"team": ("OWNED_BY", "Team", True)}),
+    "policies": ("Policy", {"approver": ("APPROVER", "Person", True)}),
+    "evidence-types": ("EvidenceType", {}),
+    "decision-types": ("Decision", {
+        "agent": ("PROPOSES", "Agent", False),
+        "policy": ("BASED_ON", "Policy", True),
+        "outcomes": ("AFFECTS", "Outcome", True),
+        "evidence": ("REQUIRES_EVIDENCE", "EvidenceType", True),
+    }),
+    "failure-modes": ("FailureMode", {"source": ("CAN_FAIL_AS", "Dependency|Agent", False)}),
+}
+
+
+def new_id(kind):
+    return f"{KINDS[kind][0].lower()}-{uuid4().hex[:8]}"
+
+
+def save(tx, kind, node_id, values, create=False):
+    """Create or edit one registry entry. Links it doesn't list, such as routes, are left alone."""
+    label, links = KINDS[kind]
+
+    def read():
+        node = tx.run(f"MATCH (n:{label} {{id: $id}}) RETURN properties(n) AS props", id=node_id).single()["props"]
+        for field, (rel, _, outward) in links.items():
+            arrow = f"-[:{rel}]->" if outward else f"<-[:{rel}]-"
+            node[field] = tx.run(
+                f"MATCH (:{label} {{id: $id}}){arrow}(t) RETURN t.id AS id ORDER BY id", id=node_id
+            ).value()
+        return [node]
+
+    if create:
+        tx.run(f"CREATE (:{label} {{id: $id}})", id=node_id).consume()
+        before = []
+    else:
+        _lock(tx, label, node_id)
+        before = read()
+
+    props = {k: v for k, v in values.items() if k not in links}
+    tx.run(f"MATCH (n:{label} {{id: $id}}) SET n += $props", id=node_id, props=props).consume()
+    for field, (rel, target_labels, outward) in links.items():
+        value = values[field]
+        targets = sorted(set(value if isinstance(value, list) else [value] if value else []))
+        left, right = ("-", "->") if outward else ("<-", "-")
+        tx.run(f"MATCH (:{label} {{id: $id}}){left}[r:{rel}]{right}() DELETE r", id=node_id).consume()
+        made = tx.run(
+            f"MATCH (n:{label} {{id: $id}}), (t:{target_labels}) WHERE t.id IN $targets "
+            f"CREATE (n){left}[:{rel}]{right}(t) RETURN t.id",
+            id=node_id, targets=targets,
+        ).value()
+        if len(made) != len(targets):
+            raise NotFound(f"Unknown {field}: {', '.join(sorted(set(targets) - set(made)))}")
+    return before, read()

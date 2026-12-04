@@ -3,7 +3,9 @@ import { useGaps, useGraph, useIncidents } from './api'
 import { Decisions } from './pages/Decisions'
 import { Gaps } from './pages/Gaps'
 import { IncidentPage } from './pages/Incident'
+import { Outcomes } from './pages/Outcomes'
 import { Overview } from './pages/Overview'
+import { Registry } from './pages/Registry'
 import { useSimulate } from './simulate'
 import { Button, ErrorNote, Pill } from './ui'
 
@@ -19,7 +21,6 @@ const NAV = [
   ['outcomes', 'Outcomes'],
   ['registry', 'Registry'],
 ] as const
-const BUILT = ['overview', 'incident', 'graph', 'gaps', 'decisions']
 
 const useHash = () =>
   useSyncExternalStore(
@@ -31,8 +32,8 @@ const useHash = () =>
   )
 
 export function App() {
-  const [page, param] = useHash().split('/')
-  const view = BUILT.includes(page) ? page : 'overview'
+  const [page, param, item] = useHash().split('/')
+  const view = NAV.some(([key]) => key === page) ? page : 'overview'
   const incidents = useIncidents()
   const graph = useGraph()
   const gaps = useGaps()
@@ -53,23 +54,17 @@ export function App() {
           Outcome<span className="text-brand">Ops</span>
         </div>
         <nav className="flex gap-1 md:flex-col">
-          {NAV.map(([key, label]) =>
-            BUILT.includes(key) ? (
-              <a
-                key={key}
-                href={`#${key}`}
-                aria-current={view === key ? 'page' : undefined}
-                className={`flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 font-semibold ${view === key ? 'bg-[#232a32] text-white' : 'text-[#c9d0d6] hover:bg-[#1e242b]'}`}
-              >
-                {label}
-                {!!badges[key] && <span className="rounded-full bg-bad px-2 text-xs text-white">{badges[key]}</span>}
-              </a>
-            ) : (
-              <span key={key} title="Not built yet" className="px-2.5 py-2 font-semibold text-[#c9d0d6] opacity-45">
-                {label}
-              </span>
-            ),
-          )}
+          {NAV.map(([key, label]) => (
+            <a
+              key={key}
+              href={`#${key}`}
+              aria-current={view === key ? 'page' : undefined}
+              className={`flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 font-semibold ${view === key ? 'bg-[#232a32] text-white' : 'text-[#c9d0d6] hover:bg-[#1e242b]'}`}
+            >
+              {label}
+              {!!badges[key] && <span className="rounded-full bg-bad px-2 text-xs text-white">{badges[key]}</span>}
+            </a>
+          ))}
         </nav>
       </aside>
 
@@ -112,6 +107,10 @@ export function App() {
             <Gaps actAs={actAs} />
           ) : view === 'decisions' ? (
             <Decisions actAs={actAs} />
+          ) : view === 'outcomes' ? (
+            <Outcomes id={param} />
+          ) : view === 'registry' ? (
+            <Registry kind={param} item={item} actAs={actAs} />
           ) : (
             <Overview />
           )}

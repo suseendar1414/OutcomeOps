@@ -66,7 +66,11 @@ export function Overview() {
               <tbody className="divide-y divide-line">
                 {outcomes.map((o) => (
                   <tr key={o.id}>
-                    <td className="p-2 font-bold">{o.name}</td>
+                    <td className="p-2 font-bold">
+                      <a href={`#outcomes/${o.id}`} className="hover:underline">
+                        {o.name}
+                      </a>
+                    </td>
                     <td className="p-2">{ownerOf(o.id)?.name ?? <Pill tone="bad">No owner</Pill>}</td>
                     <td className="p-2">{o.criticality ?? '—'}</td>
                     <td className="p-2 whitespace-nowrap">{o.sla_min == null ? '—' : formatMinutes(o.sla_min)}</td>
@@ -124,7 +128,7 @@ const Kpi = ({ label, highlight, children }: { label: string; highlight?: boolea
   </div>
 )
 
-function IncidentRow({ incident: i, demoClock }: { incident: IncidentSummary; demoClock: number }) {
+export function IncidentRow({ incident: i, demoClock }: { incident: IncidentSummary; demoClock: number }) {
   const now = useNow()
   const left = i.sla_deadline && minutesBetween(now, i.sla_deadline, demoClock)
   return (

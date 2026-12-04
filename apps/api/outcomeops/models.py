@@ -100,6 +100,6 @@ class GraphChange(Base):
     at: Mapped[datetime]
     changed_by: Mapped[str]
     node_id: Mapped[str]
-    field: Mapped[str]  # owner, team, approver, policy, route or playbook
+    field: Mapped[str]  # created, edited, or the one link that changed: owner, route, ...
     before: Mapped[list] = mapped_column(JSONB)
     after: Mapped[list] = mapped_column(JSONB)

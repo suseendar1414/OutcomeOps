@@ -149,6 +149,34 @@ with graph, graph.session() as session, session.begin_transaction() as tx:
             continue
         raise AssertionError(f"accepted {args}")
 
+    # A new branch built from scratch resolves like the seeded ones.
+    def add(kind, **values):
+        node_id = registry.new_id(kind)
+        registry.save(tx, kind, node_id, {"name": kind, **values}, create=True)
+        return node_id
+
+    team = add("teams")
+    person = add("people", title="Lead", team=team)
+    dependency = add("dependencies", team=team)
+    outcome = add("outcomes", criticality="P3", sla_min=90, owner=person, dependencies=[dependency, "dep-crm"])
+    agent = add("agents", team=team)
+    add("decision-types", agent=agent, policy=add("policies", approver=person), outcomes=[outcome], evidence=[])
+    for source in (dependency, agent):
+        r = resolve(tx, add("failure-modes", source=source))
+        assert ([o["id"] for o in r["outcomes"]], r["responder"]["id"], r["sla_min"]) == ([outcome], team, 90), r
+
+    # Editing replaces the listed links and keeps the rest.
+    registry.save(tx, "failure-modes", "fm-dw", {"name": "Renamed", "source": "dep-crm"})
+    r = resolve(tx, "fm-dw")
+    assert (r["failure"]["name"], r["source"]["id"], r["playbook"]["id"]) == ("Renamed", "dep-crm", "playbook-dw"), r
+    assert [s["id"] for s in r["route"]] == ["team-data", "person-tom"]
+    try:
+        registry.save(tx, "people", "person-sam", {"name": "Sam", "title": "x", "team": "person-tom"})
+    except registry.NotFound:
+        pass
+    else:
+        raise AssertionError("accepted a person as a team")
+
     tx.rollback()
 # Incidents. Made-up failure ids avoid clashing with real open incidents.
 routed["failure"]["id"], unrouted["failure"]["id"] = "check-routed", "check-unrouted"
