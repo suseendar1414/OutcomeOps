@@ -70,6 +70,13 @@ export function App() {
             </a>
           ))}
         </nav>
+        {/* AGPL: people using a modified version over a network must be offered its source. */}
+        <a
+          href="https://github.com/suseendar1414/OutcomeOps"
+          className="px-2.5 py-2 text-xs whitespace-nowrap text-[#8b959e] hover:underline md:mt-auto"
+        >
+          Source code (AGPL v3)
+        </a>
       </aside>
 
       <div className="min-w-0">
