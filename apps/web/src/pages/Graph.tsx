@@ -31,13 +31,13 @@ const FIXED = {
 }
 
 function subtitle(n: GraphNode, g: Index) {
-  if (n.type === 'Outcome') return g.out(n.id, 'ACCOUNTABLE_TO')[0]?.name ?? 'No owner'
+  if (n.type === 'Outcome') return g.ownerOf(n.id)?.name ?? 'No owner'
   if (n.type === 'FailureMode') {
     const playbook = g.out(n.id, 'RECOVERED_BY').length > 0
     if (g.route(n.id).length === 0) return playbook ? 'No route' : 'No route, no playbook'
     return playbook ? 'Route and playbook' : 'No playbook'
   }
-  return g.out(n.id, 'OWNED_BY')[0]?.name ?? 'No team'
+  return g.teamOf(n.id)?.name ?? 'No team'
 }
 
 type BoxData = { name: string; sub: string; bar: string; gap: boolean; hot: boolean; selected: boolean }
@@ -107,7 +107,7 @@ function layout(graph: Graph, g: Index, gaps: Map<string, Gap[]>, hot: Set<strin
           ? 'var(--color-brand)'
           : type === 'FailureMode'
             ? 'var(--color-bad)'
-            : (g.colour(g.out(n.id, 'OWNED_BY')[0]) ?? 'var(--color-line)')
+            : (g.colour(g.teamOf(n.id)) ?? 'var(--color-line)')
       const data: BoxData = {
         name: n.name, sub: subtitle(n, g), bar, gap: gaps.has(n.id), hot: hot.has(n.id), selected: n.id === selected,
       }
@@ -216,7 +216,7 @@ const Fact = ({ label, children }: { label: string; children: ReactNode }) => (
 
 function Details({ node, g, gaps }: { node: GraphNode; g: Index; gaps: Gap[] }) {
   const simulate = useSimulate()
-  const owner = g.out(node.id, 'ACCOUNTABLE_TO')[0]
+  const owner = g.ownerOf(node.id)
   const playbook = g.out(node.id, 'RECOVERED_BY')[0]
   const related = [
     ...g.links.filter((l) => l.to === node.id).map((l) => ({ label: l.inverse, id: l.from })),
@@ -236,15 +236,15 @@ function Details({ node, g, gaps }: { node: GraphNode; g: Index; gaps: Gap[] }) 
           </>
         )}
         {(node.type === 'Agent' || node.type === 'Dependency') && (
-          <Fact label="Owning team">{g.out(node.id, 'OWNED_BY')[0]?.name}</Fact>
+          <Fact label="Owning team">{g.teamOf(node.id)?.name}</Fact>
         )}
-        {g.out(node.id, 'PROPOSES').map((d) => {
-          const policy = g.out(d.id, 'BASED_ON')[0]
+        {g.out(node.id, 'MAY_PROPOSE').map((d) => {
+          const rule = g.policyOf(d.id)
           return (
             <div key={d.id} className="grid gap-2.5">
-              <Fact label="Proposes">{d.name}</Fact>
-              <Fact label="Policy">{policy?.name}</Fact>
-              <Fact label="Approver">{policy && g.out(policy.id, 'APPROVER')[0]?.name}</Fact>
+              <Fact label="May propose">{d.name}</Fact>
+              <Fact label="Policy">{rule && `${rule.policy.name} v${rule.version.version}`}</Fact>
+              <Fact label="Approver">{rule && g.approverOf(rule.version)}</Fact>
             </div>
           )
         })}

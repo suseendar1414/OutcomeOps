@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { useGaps, useGraph, type Gap, type Graph } from '../api'
-import { Options, PlaybookForm, RouteForm, inputClass, onSubmit, useSave } from '../forms'
+import { ApproverSelect, Options, PlaybookForm, RouteForm, inputClass, onSubmit, useSave } from '../forms'
+import { index } from '../graph'
 import { Button, ErrorNote, Pill } from '../ui'
 
 const TONE = { high: 'bad', medium: 'warn', low: 'neutral' } as const
@@ -15,7 +16,9 @@ export function Gaps({ actAs }: { actAs: string }) {
   return (
     <>
       <h1>
-        {gaps.length === 0
+        {checks === 0
+          ? 'Nothing to check yet'
+          : gaps.length === 0
           ? 'No accountability gaps'
           : `${gaps.length} accountability gap${gaps.length === 1 ? '' : 's'} could leave outcomes orphaned`}
       </h1>
@@ -79,24 +82,22 @@ function FixForm({ gap, graph, actAs, onDone }: { gap: Gap; graph: Graph; actAs:
       form = <LinkForm label="Approver" type="Person" graph={graph} onSave={(b) => submit(`${path}/approver`, b)} />
       break
     case 'no_policy_approver': {
-      const policyId = graph.edges.find((e) => e.type === 'BASED_ON' && e.source === gap.node.id)?.target
-      const policy = graph.nodes.find((n) => n.id === policyId)
+      const policy = index(graph).policyOf(gap.node.id)?.policy
       form = policy ? (
-        <LinkForm
-          key="approver"
-          label={`Approver for ${policy.name}`}
-          type="Person"
-          graph={graph}
-          onSave={(b) => submit(`/policies/${policy.id}/approver`, b)}
-        />
+        <form
+          onSubmit={onSubmit((f) => submit(`/policies/${policy.id}/approver`, { approver: f.get('approver') }))}
+          className="flex flex-wrap items-end gap-2.5"
+        >
+          <label className="grid gap-1 text-sm font-semibold">
+            Approver for {policy.name}
+            <ApproverSelect graph={graph} />
+          </label>
+          <Button look="primary">Save</Button>
+        </form>
       ) : (
-        <LinkForm
-          key="policy"
-          label="Policy"
-          type="Policy"
-          graph={graph}
-          onSave={(b) => submit(`/decision-types/${gap.node.id}/policy`, b)}
-        />
+        <a href="#registry/policies/new" className="font-semibold underline">
+          Add a policy for {gap.node.name}
+        </a>
       )
       break
     }

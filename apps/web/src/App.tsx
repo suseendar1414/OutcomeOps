@@ -37,14 +37,14 @@ export function App() {
   const incidents = useIncidents()
   const graph = useGraph()
   const gaps = useGaps()
-  const [savedActAs, setActAs] = useState(() => localStorage.getItem('actAs') ?? 'person-alex')
+  const [savedActAs, setActAs] = useState(() => localStorage.getItem('actAs'))
 
   const list = incidents.data?.incidents ?? []
   const active = list.filter((i) => i.status !== 'resolved').length
   const badges: Record<string, number | undefined> = { incident: active, gaps: gaps.data?.gaps.length }
   const clock = incidents.data?.demo_clock ?? 1
   const people = graph.data?.nodes.filter((n) => n.type === 'Person') ?? []
-  const actAs = people.some((p) => p.id === savedActAs) ? savedActAs : (people[0]?.id ?? '')
+  const actAs = (people.find((p) => p.id === savedActAs) ?? people[0])?.id ?? ''
   const incidentId = Number(param) || list[0]?.id
 
   return (
@@ -85,6 +85,7 @@ export function App() {
                 }}
                 className="min-h-10 rounded-lg border border-line bg-white px-2.5 text-ink"
               >
+                {people.length === 0 && <option value="">Nobody yet</option>}
                 {people.map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.name} · {p.title}
@@ -112,7 +113,7 @@ export function App() {
           ) : view === 'registry' ? (
             <Registry kind={param} item={item} actAs={actAs} />
           ) : (
-            <Overview />
+            <Overview actAs={actAs} />
           )}
         </main>
       </div>
@@ -154,6 +155,7 @@ function SimulateFailure() {
             </button>
           )
         })}
+        {failures.length === 0 && <p className="p-2.5 text-muted">No failure modes yet. Add them in the Registry.</p>}
         <ErrorNote error={simulate.error} />
       </div>
     </>

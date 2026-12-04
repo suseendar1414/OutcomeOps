@@ -3,24 +3,23 @@ import json
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field, StringConstraints, field_validator
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from . import decisions, registry
+from . import decisions, registry, schemas
 from .db import engine, graph
 from .gaps import order, scan
 from .incidents import (
     DEMO_CLOCK, Conflict, NotApprover, approve, open_incident, resolve, resolve_manually, summary, tick, to_dict,
 )
 from .models import Decision, GraphChange, Incident
-from .seed import init_graph
-from .seed.decisions import seed_decisions
 
 log = logging.getLogger("uvicorn.error")
 
@@ -36,9 +35,8 @@ async def _run_worker():
 
 @asynccontextmanager
 async def lifespan(app):
-    init_graph()
-    with Session(engine) as session, session.begin():
-        seed_decisions(session, _decision_types())
+    with graph.session() as session:
+        registry.create_constraints(session)
     worker = asyncio.create_task(_run_worker())
     yield
     worker.cancel()
@@ -67,12 +65,21 @@ def health(response: Response):
 
 
 def _read_graph(tx):
-    nodes = tx.run("MATCH (n) RETURN properties(n) AS props, labels(n)[0] AS type ORDER BY n.id")
+    # Configuration only, with each policy's current version.
+    shown = "labels({0})[0] IN $labels AND (NOT {0}:PolicyVersion OR EXISTS {{ ({0})<-[:CURRENT]-() }})".format
+    nodes = tx.run(
+        f"MATCH (n) WHERE {shown('n')} RETURN properties(n) AS props, labels(n)[0] AS type ORDER BY n.id",
+        labels=registry.LABELS,
+    )
     nodes = [{**r["props"], "type": r["type"]} for r in nodes]
+    for node in nodes:
+        if node["type"] == "PolicyVersion":
+            node["rules"] = json.loads(node["rules"])
     edges = tx.run(
-        "MATCH (a)-[r]->(b) "
+        f"MATCH (a)-[r]->(b) WHERE {shown('a')} AND {shown('b')} "
         "RETURN properties(r) AS props, a.id AS source, b.id AS target, type(r) AS type "
-        "ORDER BY source, type, target"
+        "ORDER BY source, type, target",
+        labels=registry.LABELS,
     )
     edges = [
         {**r["props"], "source": r["source"], "target": r["target"], "type": r["type"]}
@@ -208,6 +215,11 @@ def _not_found(request: Request, exc: registry.NotFound):
     return JSONResponse({"detail": str(exc)}, 404)
 
 
+@app.exception_handler(registry.Invalid)
+def _invalid(request: Request, exc: registry.Invalid):
+    return JSONResponse({"detail": [{"msg": p} for p in exc.problems]}, 422)
+
+
 def _locked_incident(session, incident_id):
     incident = session.get(Incident, incident_id, with_for_update=True)
     if incident is None:
@@ -267,129 +279,119 @@ def decide(decision_id: int, action: Literal["approve", "reject"], act_as: ActAs
         return decisions.to_dict(decision, types, decisions.paused_types(session))
 
 
-def _change_graph(act_as, node_id, field, change, *args):
-    """Apply a registry change and log who made it. If logging fails, the change is undone."""
-    _person_name(act_as)
+def _actor(act_as):
+    """Who to log a registry change under. Before anyone is registered, that is the setup itself."""
+    with graph.session() as session:
+        if session.run("RETURN EXISTS { (:Person) } AS any").single()["any"]:
+            _person_name(act_as)
+            return act_as
+    return "setup"
+
+
+def _change_graph(act_as, change):
+    """Run change(tx), which returns [(id, field, before, after)], and log it. All or nothing."""
+    actor = _actor(act_as)
     with Session(engine) as session, session.begin():
         with graph.session() as graph_session, graph_session.begin_transaction() as tx:
-            before, after = change(tx, *args)
-            session.add(GraphChange(
-                at=datetime.now(timezone.utc), changed_by=act_as, node_id=node_id,
-                field=field, before=before, after=after,
-            ))
+            changes = change(tx)
+            problems = registry.problems(tx)
+            if problems:
+                raise registry.Invalid(*problems)
+            now = datetime.now(timezone.utc)
+            session.add_all(
+                GraphChange(at=now, changed_by=actor, node_id=node_id, field=field, before=before, after=after)
+                for node_id, field, before, after in changes
+            )
             session.flush()
             tx.commit()
-    return {"before": before, "after": after}
+    return changes
 
 
-class RouteStep(BaseModel):
-    target_id: str
-    after_min: int = Field(ge=0, le=100_000)
+# Registry edits work without X-Act-As until the first person exists.
+ActAsOrSetup = Annotated[str, Header(alias="X-Act-As")]
+EXAMPLE_ORG = Path(__file__).with_name("example_org.yaml")
 
 
-class RouteBody(BaseModel):
-    steps: list[RouteStep] = Field(min_length=1, max_length=10)
-
-    @field_validator("steps")
-    @classmethod
-    def in_time_order(cls, steps):
-        times = [s.after_min for s in steps]
-        if times != sorted(times):
-            raise ValueError("each level must come no earlier than the one before")
-        return steps
+@app.get("/import/example")
+def example_org():
+    return FileResponse(EXAMPLE_ORG, media_type="application/yaml")
 
 
-class PlaybookBody(BaseModel):
-    name: str = Field(min_length=1, max_length=200)
-    duration_min: int = Field(ge=1, le=100_000)
-    approver_id: str
+@app.post("/import")
+async def import_org(request: Request, act_as: ActAsOrSetup = ""):
+    """Import an org from a YAML request body. Adds and updates, never deletes; all or nothing."""
+    source = b""
+    async for chunk in request.stream():
+        source += chunk
+        if len(source) > 1_000_000:
+            raise HTTPException(413, "The file is larger than 1 MB")
 
+    def run():
+        org = registry.parse_org(source)
+        return _change_graph(act_as, lambda tx: registry.import_org(tx, org))
 
-class LinkBody(BaseModel):
-    target_id: str
+    changes = await asyncio.to_thread(run)
+    created = sum(field == "created" for _, field, _, _ in changes)
+    return {"created": created, "updated": len({c[0] for c in changes}) - created}
 
 
 @app.put("/{kind}/{node_id}/route")
-def put_route(kind: Literal["failure-modes", "outcomes"], node_id: str, body: RouteBody, act_as: ActAs):
+def put_route(kind: Literal["failure-modes", "outcomes"], node_id: str, body: schemas.RouteBody, act_as: ActAsOrSetup = ""):
     steps = [s.model_dump() for s in body.steps]
-    return _change_graph(act_as, node_id, "route", registry.set_route, kind, node_id, steps)
+    _change_graph(act_as, lambda tx: [(node_id, "route", *registry.set_route(tx, kind, node_id, steps))])
+    return {"id": node_id}
 
 
 @app.put("/failure-modes/{node_id}/playbook")
-def put_playbook(node_id: str, body: PlaybookBody, act_as: ActAs):
-    return _change_graph(
-        act_as, node_id, "playbook", registry.set_playbook, node_id, body.name, body.duration_min, body.approver_id
-    )
+def put_playbook(node_id: str, body: schemas.PlaybookBody, act_as: ActAsOrSetup = ""):
+    _change_graph(act_as, lambda tx: [(node_id, "playbook", *registry.set_playbook(tx, node_id, body.model_dump()))])
+    return {"id": node_id}
+
+
+@app.put("/policies/{node_id}/approver")
+def put_policy_approver(node_id: str, body: schemas.ApproverBody, act_as: ActAsOrSetup = ""):
+    """Change only the approver rule, as a new policy version."""
+    _change_graph(act_as, lambda tx: [(node_id, "approver", *registry.set_policy_approver(tx, node_id, body.approver))])
+    return {"id": node_id}
 
 
 @app.put("/{kind}/{node_id}/{link}")
-def put_link(kind: str, node_id: str, link: str, body: LinkBody, act_as: ActAs):
-    """Set an owner, team, approver or policy. registry.LINKS lists the valid combinations."""
+def put_link(kind: str, node_id: str, link: str, body: schemas.LinkBody, act_as: ActAsOrSetup = ""):
+    """Set one owner, team, lead or approver. registry.LINKS lists the valid combinations."""
     if (kind, link) not in registry.LINKS:
         raise HTTPException(404, "Not Found")
-    return _change_graph(act_as, node_id, link, registry.set_link, kind, link, node_id, body.target_id)
-
-
-Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
-
-
-class NamedBody(BaseModel):
-    name: Name
-
-
-class PersonBody(NamedBody):
-    title: Name
-    team: str
-
-
-class OutcomeBody(NamedBody):
-    criticality: Literal["P1", "P2", "P3", "P4"]
-    sla_min: int = Field(ge=1, le=100_000)
-    owner: str
-    dependencies: list[str] = []
-
-
-class OwnedBody(NamedBody):
-    team: str | None = None
-
-
-class PolicyBody(NamedBody):
-    approver: str | None = None
-
-
-class DecisionTypeBody(NamedBody):
-    agent: str
-    policy: str | None = None
-    outcomes: list[str] = []
-    evidence: list[str] = []
-
-
-class FailureModeBody(NamedBody):
-    source: str
+    _change_graph(act_as, lambda tx: [(node_id, link, *registry.set_link(tx, kind, link, node_id, body.target_id))])
+    return {"id": node_id}
 
 
 def _add_registry_routes(kind, body_type):
-    @app.post(f"/{kind}", status_code=201, name=f"Add to {kind}")
-    def create(body: body_type, act_as: ActAs):
-        node_id = registry.new_id(kind)
-        _change_graph(act_as, node_id, "created", registry.save, kind, node_id, body.model_dump(), True)
+    def save(act_as, node_id, body, create):
+        values = body.model_dump()
+        if kind == "policies":
+            values["rules"] = body.rules.model_dump(exclude_none=True)
+            change = lambda tx: registry.save_policy(tx, node_id, values, create)  # noqa: E731
+        else:
+            change = lambda tx: registry.save(tx, kind, node_id, values, create)  # noqa: E731
+        _change_graph(act_as, lambda tx: [(node_id, "created" if create else "edited", *change(tx))])
         return {"id": node_id}
 
+    @app.post(f"/{kind}", status_code=201, name=f"Add to {kind}")
+    def create(body: body_type, act_as: ActAsOrSetup = ""):
+        return save(act_as, registry.new_id(kind), body, True)
+
     @app.put(f"/{kind}/{{node_id}}", name=f"Edit {kind}")
-    def edit(node_id: str, body: body_type, act_as: ActAs):
-        _change_graph(act_as, node_id, "edited", registry.save, kind, node_id, body.model_dump())
-        return {"id": node_id}
+    def edit(node_id: str, body: body_type, act_as: ActAsOrSetup = ""):
+        return save(act_as, node_id, body, False)
 
 
 for _kind, _body in {
-    "teams": NamedBody,
-    "people": PersonBody,
-    "outcomes": OutcomeBody,
-    "dependencies": OwnedBody,
-    "agents": OwnedBody,
-    "policies": PolicyBody,
-    "evidence-types": NamedBody,
-    "decision-types": DecisionTypeBody,
-    "failure-modes": FailureModeBody,
+    "people": schemas.PersonBody,
+    "teams": schemas.TeamBody,
+    "dependencies": schemas.DependencyBody,
+    "outcomes": schemas.OutcomeBody,
+    "agents": schemas.AgentBody,
+    "decision-types": schemas.DecisionTypeBody,
+    "policies": schemas.PolicyBody,
+    "failure-modes": schemas.FailureModeBody,
 }.items():
     _add_registry_routes(_kind, _body)

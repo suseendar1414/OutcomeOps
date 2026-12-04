@@ -17,10 +17,9 @@ export function Decisions({ actAs }: { actAs: string }) {
   const pending = data.filter((d) => d.status === 'pending').length
 
   const approve = (d: Decision) => {
-    const missing = d.evidence.filter((e) => !e.provided).map((e) => e.name)
     const concerns = [
       d.low_confidence && `confidence is only ${d.confidence.toFixed(2)}`,
-      missing.length > 0 && `missing evidence: ${missing.join(', ')}`,
+      d.missing_evidence.length > 0 && `missing evidence: ${d.missing_evidence.map(words).join(', ')}`,
     ].filter(Boolean)
     if (concerns.length && !confirm(`D-${d.id}: ${concerns.join('; ')}. Approve anyway? It will be listed as a gap.`)) return
     decide.mutate({ id: d.id, action: 'approve' })
@@ -58,15 +57,20 @@ export function Decisions({ actAs }: { actAs: string }) {
                   <span className="text-muted">{d.summary}</span>
                 </td>
                 <td className="p-2">{d.agent_name}</td>
-                <td className="p-2">{d.policy?.name ?? <Pill tone="bad">None</Pill>}</td>
+                <td className="p-2">{d.policy ? `${d.policy.name} v${d.policy.version}` : <Pill tone="bad">None</Pill>}</td>
                 <td className="p-2">
                   <Pill tone={d.low_confidence ? 'bad' : 'neutral'}>{d.confidence.toFixed(2)}</Pill>
                 </td>
                 <td className="p-2">
                   <ul className="flex flex-wrap gap-1">
+                    {d.missing_evidence.map((e) => (
+                      <li key={e}>
+                        <Pill tone="bad">Missing: {words(e)}</Pill>
+                      </li>
+                    ))}
                     {d.evidence.map((e) => (
-                      <li key={e.id}>
-                        <Pill tone={e.provided ? 'neutral' : 'bad'}>{e.provided ? e.name : `Missing: ${e.name}`}</Pill>
+                      <li key={e}>
+                        <Pill tone="neutral">{words(e)}</Pill>
                       </li>
                     ))}
                   </ul>
@@ -98,12 +102,15 @@ export function Decisions({ actAs }: { actAs: string }) {
         </table>
       </div>
       <p className="mt-4 text-sm text-muted">
-        Confidence under 0.70 and missing evidence are shown in red. Approve and Reject appear only for the policy's
-        approver: try “View as” Nina Patel or Arjun Rao.
+        Confidence below the policy's minimum and missing evidence are shown in red. Approve and Reject appear only for
+        the approver: switch “View as” to them.
       </p>
     </>
   )
 }
+
+/** win_loss_history -> win loss history */
+const words = (kind: string) => kind.replaceAll('_', ' ')
 
 const Status = ({ decision: d }: { decision: Decision }) =>
   d.paused_by_incident ? (

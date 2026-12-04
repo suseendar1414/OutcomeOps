@@ -4,28 +4,25 @@ MATCH (f:FailureMode {id: $id})<-[:CAN_FAIL_AS]-(source)
 RETURN
   f {.id, .name} AS failure,
   source {.id, .name, type: labels(source)[0]} AS source,
-  head([(source)-[:OWNED_BY]->(t:Team) | t {.id, .name, type: 'Team'}]) AS owning_team,
+  head([(source)<-[:OWNS_AGENT|OWNS_DEPENDENCY]-(t:Team) | t {.id, .name, type: 'Team'}]) AS owning_team,
 
   // Blast radius, strictest SLA first. A dependency hits the outcomes that depend
-  // on it; an agent hits the outcomes its decisions affect.
+  // on it; an agent hits the outcomes that decisions it may propose affect.
   COLLECT {
     MATCH (o:Outcome)
     WHERE EXISTS { (o)-[:DEPENDS_ON]->(source) }
-       OR EXISTS { (source)-[:PROPOSES]->(:Decision)-[:AFFECTS]->(o) }
+       OR EXISTS { (source)-[:MAY_PROPOSE]->(:DecisionType)-[:AFFECTS]->(o) }
     RETURN o {
       .id, .name, .criticality, .sla_min,
-      owner: head([(o)-[:ACCOUNTABLE_TO]->(p:Person) | p {.id, .name, .title}]),
+      owner: head([(o)<-[:OWNS_OUTCOME]-(p:Person) | p {.id, .name, .title}]),
       route: COLLECT {
         MATCH (o)-[:AT_RISK_TRIGGERS]->(:EscalationPath)-[r:ROUTES_TO]->(t)
         RETURN t {.id, .name, .title, type: labels(t)[0], level: r.level, after_min: r.after_min} AS step
         ORDER BY r.level, t:Team DESC, t.id
       },
       decisions: COLLECT {
-        MATCH (d:Decision)-[:AFFECTS]->(o)
-        RETURN d {
-          .id, .name,
-          approver: head([(d)-[:BASED_ON]->(:Policy)-[:APPROVER]->(p:Person) | p {.id, .name, .title}])
-        }
+        MATCH (d:DecisionType)-[:AFFECTS]->(o)
+        RETURN d {.id, .name}
         ORDER BY d.id
       }
     }

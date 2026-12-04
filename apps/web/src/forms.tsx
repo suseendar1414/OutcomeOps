@@ -18,6 +18,25 @@ export function useSave(actAs: string, onDone: () => void) {
   })
 }
 
+export const ApproverSelect = ({ graph, value, optional }: { graph: Graph; value?: string; optional?: boolean }) => (
+  <select name="approver" required={!optional} defaultValue={value ?? ''} className={inputClass}>
+    <option value="" disabled={!optional}>
+      {optional ? 'Nobody (shows as a gap)' : 'Choose…'}
+    </option>
+    <option value="outcome_owner">The outcome's owner</option>
+    <option value="team_lead">The agent's team lead</option>
+    <optgroup label="A named person">
+      {graph.nodes
+        .filter((n) => n.type === 'Person')
+        .map((n) => (
+          <option key={n.id} value={`person:${n.id}`}>
+            {n.name} · {n.title}
+          </option>
+        ))}
+    </optgroup>
+  </select>
+)
+
 export const Options = ({ graph, type }: { graph: Graph; type: string }) =>
   graph.nodes
     .filter((n) => n.type === type)
@@ -39,13 +58,13 @@ type PlaybookProps = FormProps & { playbook?: GraphNode; approverId?: string }
 export const PlaybookForm = ({ graph, onSave, playbook, approverId }: PlaybookProps) => (
   <form
     onSubmit={onSubmit((f) =>
-      onSave({ name: f.get('name'), duration_min: Number(f.get('minutes')), approver_id: f.get('approver') }),
+      onSave({ name: f.get('name'), duration_min: Number(f.get('minutes')), approver: f.get('approver') }),
     )}
     className="flex flex-wrap items-end gap-2.5"
   >
     <label className="grid grow gap-1 text-sm font-semibold">
       Recovery action
-      <input name="name" defaultValue={playbook?.name} required maxLength={200} placeholder="Switch to manual contract flow" className={inputClass} />
+      <input name="name" defaultValue={playbook?.name} required maxLength={200} placeholder="Fail over to the standby region" className={inputClass} />
     </label>
     <label className="grid gap-1 text-sm font-semibold">
       Minutes to run
@@ -64,7 +83,7 @@ export const PlaybookForm = ({ graph, onSave, playbook, approverId }: PlaybookPr
   </form>
 )
 
-type Step = { key: number; target_id: string; after_min: number }
+type Step = { key: number; to: string; after_min: number }
 
 type RouteProps = FormProps & { nodeId: string; addLevel?: boolean }
 
@@ -77,16 +96,16 @@ export function RouteForm({ nodeId, graph, onSave, addLevel }: RouteProps) {
     const current = graph.edges
       .filter((e) => e.type === 'ROUTES_TO' && paths.includes(e.source))
       .sort((a, b) => a.level! - b.level!)
-      .map((e, key) => ({ key, target_id: e.target, after_min: e.after_min! }))
+      .map((e, key) => ({ key, to: e.target, after_min: e.after_min! }))
     return addLevel || current.length === 0 ? [...current, next(current)] : current
   })
   const update = (key: number, change: Partial<Step>) =>
     setSteps(steps.map((s) => (s.key === key ? { ...s, ...change } : s)))
-  const last = graph.nodes.find((n) => n.id === steps.at(-1)?.target_id)
+  const last = graph.nodes.find((n) => n.id === steps.at(-1)?.to)
 
   return (
     <form
-      onSubmit={onSubmit(() => onSave({ steps: steps.map(({ target_id, after_min }) => ({ target_id, after_min })) }))}
+      onSubmit={onSubmit(() => onSave({ steps: steps.map(({ to, after_min }) => ({ to, after_min })) }))}
       className="grid gap-2.5"
     >
       {steps.map((step, i) => (
@@ -95,8 +114,8 @@ export function RouteForm({ nodeId, graph, onSave, addLevel }: RouteProps) {
           <select
             aria-label={`Level ${i + 1}: who to page`}
             required
-            value={step.target_id}
-            onChange={(e) => update(step.key, { target_id: e.target.value })}
+            value={step.to}
+            onChange={(e) => update(step.key, { to: e.target.value })}
             className={inputClass}
           >
             <option value="" disabled>
@@ -144,6 +163,6 @@ export function RouteForm({ nodeId, graph, onSave, addLevel }: RouteProps) {
 
 const next = (steps: Step[]): Step => ({
   key: Math.max(-1, ...steps.map((s) => s.key)) + 1,
-  target_id: '',
+  to: '',
   after_min: steps.length ? steps.at(-1)!.after_min + 15 : 0,
 })

@@ -44,7 +44,7 @@ export function Outcomes({ id }: { id: string | undefined }) {
                     {o.name}
                   </a>
                 </td>
-                <td className="p-2">{g.out(o.id, 'ACCOUNTABLE_TO')[0]?.name ?? <Pill tone="bad">No owner</Pill>}</td>
+                <td className="p-2">{g.ownerOf(o.id)?.name ?? <Pill tone="bad">No owner</Pill>}</td>
                 <td className="p-2">{o.criticality ?? '—'}</td>
                 <td className="p-2 whitespace-nowrap">{o.sla_min == null ? '—' : formatMinutes(o.sla_min)}</td>
                 <td className="p-2">{names(agentsOf(o, g))}</td>
@@ -64,7 +64,7 @@ export function Outcomes({ id }: { id: string | undefined }) {
 const names = (nodes: GraphNode[]) => nodes.map((n) => n.name).join(', ') || '—'
 
 const agentsOf = (o: GraphNode, g: Index) => [
-  ...new Set(g.into(o.id, 'AFFECTS').flatMap((d) => g.into(d.id, 'PROPOSES'))),
+  ...new Set(g.into(o.id, 'AFFECTS').flatMap((d) => g.into(d.id, 'MAY_PROPOSE'))),
 ]
 
 const Status = ({ incidents }: { incidents: IncidentSummary[] }) =>
@@ -79,7 +79,7 @@ type DetailProps = {
 }
 
 function Detail({ o, g, gaps, incidents, demoClock }: DetailProps) {
-  const owner = g.out(o.id, 'ACCOUNTABLE_TO')[0]
+  const owner = g.ownerOf(o.id)
   const dependencies = g.out(o.id, 'DEPENDS_ON')
   const agents = agentsOf(o, g)
   const failures = [...dependencies, ...agents].flatMap((source) =>
@@ -113,20 +113,20 @@ function Detail({ o, g, gaps, incidents, demoClock }: DetailProps) {
         <Card title="Depends on">
           <List empty="No dependencies recorded.">
             {dependencies.map((d) => (
-              <Row key={d.id} name={d.name} detail={g.out(d.id, 'OWNED_BY')[0]?.name ?? 'No owning team'} />
+              <Row key={d.id} name={d.name} detail={g.teamOf(d.id)?.name ?? 'No owning team'} />
             ))}
           </List>
         </Card>
         <Card title="AI decisions that affect it">
           <List empty="No agent decisions affect this outcome.">
             {g.into(o.id, 'AFFECTS').map((d) => {
-              const policy = g.out(d.id, 'BASED_ON')[0]
-              const approver = policy && g.out(policy.id, 'APPROVER')[0]
+              const rule = g.policyOf(d.id)
+              const approver = rule && g.approverOf(rule.version)
               return (
                 <Row
                   key={d.id}
                   name={d.name}
-                  detail={`${names(g.into(d.id, 'PROPOSES'))} · ${policy?.name ?? 'No policy'} · ${approver ? `approved by ${approver.name}` : 'no approver'}`}
+                  detail={`${names(g.into(d.id, 'MAY_PROPOSE'))} · ${rule?.policy.name ?? 'No policy'} · Approver: ${approver ?? 'nobody'}`}
                 />
               )
             })}

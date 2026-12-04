@@ -38,17 +38,38 @@ export type Decision = {
   id: number
   type: Ref
   agent_name: string
-  policy: Ref | null
+  policy: (Ref & { version: number }) | null
   approver: Person | null
   summary: string
   confidence: number
   low_confidence: boolean
-  evidence: (Ref & { provided: boolean })[]
+  evidence: string[]
+  missing_evidence: string[]
   status: 'pending' | 'approved' | 'rejected'
   paused_by_incident: number | null
 }
 
-export type GraphNode = Ref & { type: string; title?: string; criticality?: string; sla_min?: number; duration_min?: number }
+export type Rules = {
+  max_value?: number
+  cumulative?: { window_days: number; max_total: number }
+  min_confidence?: number
+  required_evidence: string[]
+}
+export type GraphNode = Ref & {
+  type: string
+  title?: string
+  kind?: string
+  criticality?: string
+  sla_min?: number
+  duration_min?: number
+  value_field?: string
+  evidence_kinds?: string[]
+  // PolicyVersion
+  version?: number
+  gated?: boolean
+  rules?: Rules
+  approver?: string
+}
 export type GraphEdge = { source: string; target: string; type: string; level?: number; after_min?: number }
 export type Graph = { nodes: GraphNode[]; edges: GraphEdge[] }
 
@@ -56,7 +77,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`/api${path}`, init)
   if (!res.ok) {
     const detail = await res.json().then((b) => b.detail, () => null)
-    const message = Array.isArray(detail) ? detail[0]?.msg : detail // validation errors come as a list
+    const message = Array.isArray(detail) ? detail.map((d) => d.msg).join('\n') : detail // validation errors come as a list
     throw new Error(message ?? `Request failed (${res.status})`)
   }
   return res.json()
@@ -70,6 +91,13 @@ export const send = <T>(method: string, path: string, body?: unknown, actAs?: st
   })
 
 export const post = <T>(path: string, body?: unknown, actAs?: string) => send<T>('POST', path, body, actAs)
+
+export const importOrg = (yaml: string, actAs: string) =>
+  request<{ created: number; updated: number }>('/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/yaml', ...(actAs && { 'X-Act-As': actAs }) },
+    body: yaml,
+  })
 
 // Server time minus browser time. On the demo clock, one second of drift is a whole minute.
 export let clockOffset = 0

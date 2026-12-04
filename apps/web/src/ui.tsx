@@ -27,7 +27,7 @@ export const Empty = ({ children }: { children: ReactNode }) => (
 
 export const ErrorNote = ({ error }: { error: Error | null }) =>
   error && (
-    <p role="alert" className="mt-2 rounded-lg bg-bad-soft px-3 py-2 text-sm font-semibold text-bad">
+    <p role="alert" className="mt-2 rounded-lg whitespace-pre-line bg-bad-soft px-3 py-2 text-sm font-semibold text-bad">
       {error.message}
     </p>
   )

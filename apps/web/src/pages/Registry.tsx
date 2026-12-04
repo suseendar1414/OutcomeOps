@@ -1,55 +1,62 @@
 import { useGraph, type Graph, type GraphNode } from '../api'
-import { Options, PlaybookForm, RouteForm, inputClass, onSubmit, useSave } from '../forms'
+import { ApproverSelect, Options, PlaybookForm, RouteForm, inputClass, onSubmit, useSave } from '../forms'
 import { index, type Index } from '../graph'
+import { ImportOrg } from '../ImportOrg'
 import { Button, ErrorNote } from '../ui'
 
 type Field = { key: string; label: string } & (
-  | { input: 'text' | 'minutes' | 'criticality' }
+  | { input: 'text' | 'optional-text' | 'list' | 'minutes' | 'criticality' }
   | { input: 'one' | 'many'; rel: string; types: string[]; inward?: boolean; optional?: boolean }
 )
 type Kind = { title: string; one: string; type: string; fields: Field[] }
 
 const name: Field = { key: 'name', label: 'Name', input: 'text' }
-const team: Field = { key: 'team', label: 'Owning team', input: 'one', rel: 'OWNED_BY', types: ['Team'], optional: true }
+const team = (rel: string): Field => ({
+  key: 'team', label: 'Owning team', input: 'one', rel, types: ['Team'], inward: true, optional: true,
+})
 
 // Mirrors registry.KINDS in the API.
 const KINDS: Record<string, Kind> = {
-  teams: { title: 'Teams', one: 'team', type: 'Team', fields: [name] },
-  people: {
-    title: 'People', one: 'person', type: 'Person',
+  people: { title: 'People', one: 'person', type: 'Person', fields: [name, { key: 'title', label: 'Job title', input: 'text' }] },
+  teams: {
+    title: 'Teams', one: 'team', type: 'Team',
     fields: [
       name,
-      { key: 'title', label: 'Job title', input: 'text' },
-      { key: 'team', label: 'Team', input: 'one', rel: 'MEMBER_OF', types: ['Team'] },
+      { key: 'lead', label: 'Team lead', input: 'one', rel: 'LEADS_TEAM', types: ['Person'], inward: true, optional: true },
     ],
+  },
+  dependencies: {
+    title: 'Dependencies', one: 'dependency', type: 'Dependency',
+    fields: [name, { key: 'kind', label: 'Kind (API, database, vendor…)', input: 'optional-text' }, team('OWNS_DEPENDENCY')],
   },
   outcomes: {
     title: 'Outcomes', one: 'outcome', type: 'Outcome',
     fields: [
       name,
-      { key: 'owner', label: 'Accountable person', input: 'one', rel: 'ACCOUNTABLE_TO', types: ['Person'] },
+      {
+        key: 'owner', label: 'Accountable person', input: 'one', rel: 'OWNS_OUTCOME', types: ['Person'], inward: true,
+        optional: true,
+      },
       { key: 'criticality', label: 'Criticality', input: 'criticality' },
       { key: 'sla_min', label: 'Recovery SLA (minutes)', input: 'minutes' },
       { key: 'dependencies', label: 'Depends on', input: 'many', rel: 'DEPENDS_ON', types: ['Dependency'] },
     ],
   },
-  dependencies: { title: 'Dependencies', one: 'dependency', type: 'Dependency', fields: [name, team] },
-  agents: { title: 'Agents', one: 'agent', type: 'Agent', fields: [name, team] },
-  policies: {
-    title: 'Policies', one: 'policy', type: 'Policy',
-    fields: [name, { key: 'approver', label: 'Approver', input: 'one', rel: 'APPROVER', types: ['Person'], optional: true }],
-  },
+  agents: { title: 'Agents', one: 'agent', type: 'Agent', fields: [name, team('OWNS_AGENT')] },
   'decision-types': {
-    title: 'Decision types', one: 'decision type', type: 'Decision',
+    title: 'Decision types', one: 'decision type', type: 'DecisionType',
     fields: [
       name,
-      { key: 'agent', label: 'Proposed by', input: 'one', rel: 'PROPOSES', types: ['Agent'], inward: true },
-      { key: 'policy', label: 'Policy', input: 'one', rel: 'BASED_ON', types: ['Policy'], optional: true },
+      { key: 'value_field', label: 'What its number means (percent, amount…), if it has one', input: 'optional-text' },
+      { key: 'evidence_kinds', label: 'Kinds of evidence, separated by commas', input: 'list' },
+      { key: 'agents', label: 'May be proposed by', input: 'many', rel: 'MAY_PROPOSE', types: ['Agent'], inward: true },
       { key: 'outcomes', label: 'Affects', input: 'many', rel: 'AFFECTS', types: ['Outcome'] },
-      { key: 'evidence', label: 'Evidence needed', input: 'many', rel: 'REQUIRES_EVIDENCE', types: ['EvidenceType'] },
     ],
   },
-  'evidence-types': { title: 'Evidence', one: 'evidence type', type: 'EvidenceType', fields: [name] },
+  policies: {
+    title: 'Policies', one: 'policy', type: 'Policy',
+    fields: [name, { key: 'governs', label: 'Governs', input: 'one', rel: 'GOVERNS', types: ['DecisionType'] }],
+  },
   'failure-modes': {
     title: 'Failure modes', one: 'failure mode', type: 'FailureMode',
     fields: [
@@ -59,6 +66,10 @@ const KINDS: Record<string, Kind> = {
   },
 }
 
+const list = (value: FormDataEntryValue | null) =>
+  String(value ?? '').split(',').map((v) => v.trim()).filter(Boolean)
+const number = (value: FormDataEntryValue | null) => (value ? Number(value) : null)
+
 const linked = (n: GraphNode | undefined, f: Field, g: Index) =>
   !n || !('rel' in f) ? [] : f.inward ? g.into(n.id, f.rel) : g.out(n.id, f.rel)
 
@@ -67,7 +78,7 @@ type Props = { kind: string | undefined; item: string | undefined; actAs: string
 export function Registry({ kind: param, item, actAs }: Props) {
   const { data: graph } = useGraph()
   if (!graph) return null
-  const kindId = param && KINDS[param] ? param : 'teams'
+  const kindId = param && KINDS[param] ? param : 'people'
   const kind = KINDS[kindId]
   const g = index(graph)
   const items = graph.nodes.filter((n) => n.type === kind.type).sort((a, b) => a.name.localeCompare(b.name))
@@ -125,6 +136,12 @@ export function Registry({ kind: param, item, actAs }: Props) {
           </li>
         ))}
       </ul>
+      <details className="mt-6">
+        <summary className="cursor-pointer font-semibold">Import from a YAML file</summary>
+        <div className="mt-3">
+          <ImportOrg actAs={actAs} />
+        </div>
+      </details>
     </>
   )
 }
@@ -135,9 +152,24 @@ const describe = (n: GraphNode, kind: Kind, g: Index) =>
     .map((f) =>
       'rel' in f
         ? `${f.label}: ${linked(n, f, g).map((t) => t.name).join(', ') || 'none'}`
-        : `${f.label}: ${n[f.key as 'title'] ?? 'none'}`,
+        : `${f.label.split(/ \(|,/)[0]}: ${[n[f.key as 'title'] ?? []].flat().join(', ') || 'none'}`,
     )
+    .concat(kind.type === 'Policy' ? describeRules(g.out(n.id, 'CURRENT')[0], g) : [])
     .join(' · ')
+
+function describeRules(v: GraphNode | undefined, g: Index) {
+  if (!v?.rules) return []
+  const { max_value, cumulative, min_confidence, required_evidence } = v.rules
+  return [
+    `Version ${v.version}`,
+    `Approver: ${g.approverOf(v) ?? 'none'}`,
+    v.gated ? 'Checked before it runs' : 'Logged only',
+    max_value != null && `At most ${max_value} each`,
+    cumulative && `At most ${cumulative.max_total} per subject in ${cumulative.window_days} days`,
+    min_confidence != null && `Confidence at least ${min_confidence}`,
+    required_evidence.length > 0 && `Needs ${required_evidence.join(', ')}`,
+  ].filter((part) => typeof part === 'string')
+}
 
 type EditorProps = { kindId: string; node?: GraphNode; graph: Graph; g: Index; actAs: string }
 
@@ -150,13 +182,34 @@ function Editor({ kindId, node, graph, g, actAs }: EditorProps) {
   const path = `/${kindId}/${node?.id}`
   const playbook = node && g.out(node.id, 'RECOVERED_BY')[0]
 
-  const read = (form: FormData) =>
-    Object.fromEntries(
+  const version = node && kindId === 'policies' ? g.out(node.id, 'CURRENT')[0] : undefined
+
+  const read = (form: FormData) => ({
+    ...Object.fromEntries(
       kind.fields.map((f) => [
         f.key,
-        f.input === 'many' ? form.getAll(f.key) : f.input === 'minutes' ? Number(form.get(f.key)) : form.get(f.key) || null,
+        f.input === 'many'
+          ? form.getAll(f.key)
+          : f.input === 'list'
+            ? list(form.get(f.key))
+            : f.input === 'minutes'
+              ? Number(form.get(f.key))
+              : form.get(f.key) || null,
       ]),
-    )
+    ),
+    ...(kindId === 'policies' && {
+      gated: form.has('gated'),
+      approver: form.get('approver') || null,
+      rules: {
+        max_value: number(form.get('max_value')),
+        cumulative: form.get('max_total')
+          ? { max_total: number(form.get('max_total')), window_days: number(form.get('window_days')) }
+          : null,
+        min_confidence: number(form.get('min_confidence')),
+        required_evidence: list(form.get('required_evidence')),
+      },
+    }),
+  })
 
   return (
     <fieldset disabled={save.isPending} className="mt-3 grid gap-5 rounded-lg bg-panel p-4">
@@ -171,6 +224,7 @@ function Editor({ kindId, node, graph, g, actAs }: EditorProps) {
           {kind.fields.map((f) => (
             <FieldInput key={f.key} field={f} node={node} graph={graph} g={g} />
           ))}
+          {kindId === 'policies' && <PolicyRules version={version} graph={graph} />}
         </div>
         <div className="flex gap-2">
           <Button look="primary">{node ? 'Save' : `Add ${kind.one}`}</Button>
@@ -229,8 +283,14 @@ function FieldInput({ field: f, node, graph, g }: { field: Field; node?: GraphNo
   return (
     <label className="grid gap-1 text-sm font-semibold">
       {f.label}
-      {f.input === 'text' ? (
-        <input name={f.key} required maxLength={200} defaultValue={node?.[f.key as 'name']} className={inputClass} />
+      {f.input === 'text' || f.input === 'optional-text' || f.input === 'list' ? (
+        <input
+          name={f.key}
+          required={f.input === 'text'}
+          maxLength={f.input === 'list' ? 1000 : 200}
+          defaultValue={[node?.[f.key as 'name'] ?? []].flat().join(', ')}
+          className={inputClass}
+        />
       ) : f.input === 'minutes' ? (
         <input
           name={f.key}
@@ -258,5 +318,39 @@ function FieldInput({ field: f, node, graph, g }: { field: Field; node?: GraphNo
         </select>
       ) : null}
     </label>
+  )
+}
+
+function PolicyRules({ version, graph }: { version?: GraphNode; graph: Graph }) {
+  const rules = version?.rules
+  const numberField = (name: string, label: string, value: number | undefined, extra?: { max?: number; min?: number }) => (
+    <label className="grid gap-1 text-sm font-semibold">
+      {label}
+      <input name={name} type="number" step="any" min={0} {...extra} defaultValue={value} className={inputClass} />
+    </label>
+  )
+  return (
+    <>
+      <label className="grid gap-1 text-sm font-semibold">
+        Approver
+        <ApproverSelect optional graph={graph} value={version?.approver} />
+      </label>
+      {numberField('min_confidence', 'Minimum confidence (0 to 1)', rules?.min_confidence, { max: 1 })}
+      {numberField('max_value', 'Most allowed per decision', rules?.max_value)}
+      {numberField('max_total', 'Most allowed in total per subject', rules?.cumulative?.max_total)}
+      {numberField('window_days', 'Days that total covers', rules?.cumulative?.window_days ?? 30, { min: 1, max: 3650 })}
+      <label className="grid gap-1 text-sm font-semibold">
+        Required evidence, separated by commas
+        <input name="required_evidence" defaultValue={rules?.required_evidence.join(', ')} className={inputClass} />
+      </label>
+      <label className="flex items-center gap-2 text-sm font-semibold">
+        <input type="checkbox" name="gated" defaultChecked={version?.gated ?? true} />
+        Check decisions before they run
+      </label>
+      <p className="text-sm text-muted sm:col-span-2">
+        Leave a limit empty for no limit. Changing any rule saves a new version; past decisions keep the version that
+        judged them.
+      </p>
+    </>
   )
 }

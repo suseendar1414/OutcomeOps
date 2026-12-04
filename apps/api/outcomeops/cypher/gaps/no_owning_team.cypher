@@ -2,4 +2,4 @@
 // severity: medium
 // fix: Assign an owning team
 MATCH (n:Dependency|Agent)
-RETURN n, EXISTS { (n)-[:OWNED_BY]->(:Team) } AS ok
+RETURN n, EXISTS { (n)<-[:OWNS_AGENT|OWNS_DEPENDENCY]-(:Team) } AS ok

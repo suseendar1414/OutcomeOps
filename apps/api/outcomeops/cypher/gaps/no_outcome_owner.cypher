@@ -2,4 +2,4 @@
 // severity: high
 // fix: Assign one accountable person
 MATCH (n:Outcome)
-RETURN n, COUNT { (n)-[:ACCOUNTABLE_TO]->(:Person) } = 1 AS ok
+RETURN n, COUNT { (n)<-[:OWNS_OUTCOME]-(:Person) } = 1 AS ok

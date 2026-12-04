@@ -1,3 +1,4 @@
+import json
 from datetime import timedelta
 from pathlib import Path
 
@@ -7,7 +8,6 @@ from .incidents import Conflict, NotApprover
 from .models import Decision, Incident
 
 TYPES = (Path(__file__).parent / "cypher/decision_types.cypher").read_text()
-LOW_CONFIDENCE = 0.7
 RISKY_WINDOW = timedelta(days=30)
 
 
@@ -16,18 +16,41 @@ class InvalidDecision(Exception):
 
 
 def load_types(tx):
-    return {row["id"]: row for row in tx.run(TYPES).data()}
+    types = {row["id"]: row for row in tx.run(TYPES).data()}
+    for kind in types.values():
+        kind["rules"] = json.loads(kind["policy"].pop("rules")) if kind["policy"] else {}
+    return types
 
 
 def _type_of(decision, types):
     return types.get(decision.type_id) or {  # type since removed from the graph
         "id": decision.type_id, "name": decision.type_id,
-        "agents": [], "policy": None, "approver": None, "evidence": [], "outcomes": [],
+        "agents": [], "policy": None, "rules": {}, "evidence_kinds": [], "outcomes": [],
     }
 
 
+def _agent(decision, kind):
+    return next((a for a in kind["agents"] if a["id"] == decision.agent_id), None)
+
+
+def _approver(decision, kind):
+    """Follow the policy's approver rule along the owner edges as they are now."""
+    rule = kind["policy"] and kind["policy"]["approver"]
+    if rule == "team_lead":
+        agent = _agent(decision, kind)
+        return agent and agent["lead"]
+    if rule == "outcome_owner":
+        # ponytail: first affected outcome, until decisions name the one they target
+        return kind["outcomes"][0]["owner"] if kind["outcomes"] else None
+    return kind["policy"] and kind["policy"]["person"]
+
+
 def _missing(decision, kind):
-    return [e["name"] for e in kind["evidence"] if e["id"] not in decision.evidence]
+    return [e for e in kind["rules"].get("required_evidence", []) if e not in decision.evidence]
+
+
+def _low_confidence(decision, kind):
+    return decision.confidence < kind["rules"].get("min_confidence", 0)
 
 
 def paused_types(session):
@@ -42,7 +65,7 @@ def propose(session, types, type_id, agent_id, summary, confidence, evidence, no
         raise InvalidDecision("Unknown decision type")
     if agent_id not in [a["id"] for a in kind["agents"]]:
         raise InvalidDecision(f"This agent does not propose: {kind['name']}")
-    unknown = set(evidence) - {e["id"] for e in kind["evidence"]}
+    unknown = set(evidence) - set(kind["evidence_kinds"])
     if unknown:
         raise InvalidDecision(f"Unknown evidence for {kind['name']}: {', '.join(sorted(unknown))}")
     decision = Decision(
@@ -56,11 +79,11 @@ def propose(session, types, type_id, agent_id, summary, confidence, evidence, no
 
 def decide(session, types, decision, verdict, person_id, reason, now):
     """Approve or reject. Only the policy's current approver may."""
-    approver = _type_of(decision, types)["approver"]
+    approver = _approver(decision, _type_of(decision, types))
     if decision.status != "pending":
         raise Conflict(f"Decision is already {decision.status}")
     if approver is None:
-        raise Conflict("This decision's policy has no approver")
+        raise Conflict("Nobody can approve this: its policy has no approver")
     if person_id != approver["id"]:
         raise NotApprover(f"Only {approver['name']} can decide this")
     # Rejecting is always safe; approving waits until the incident is over.
@@ -78,13 +101,14 @@ def risky_approvals(session, types, now):
     recent = select(Decision).where(Decision.status == "approved", Decision.decided_at > now - RISKY_WINDOW)
     gaps = []
     for d in session.scalars(recent.order_by(Decision.id)):
-        if d.confidence < LOW_CONFIDENCE or _missing(d, _type_of(d, types)):
+        kind = _type_of(d, types)
+        if _low_confidence(d, kind) or _missing(d, kind):
             gaps.append({
                 "rule": "risky_approval",
                 "name": "Decision approved with low confidence or missing evidence",
                 "severity": "medium",
                 "fix": "Review this approval with the policy's approver",
-                "node": {"id": d.type_id, "type": "Decision", "name": f"D-{d.id}: {d.summary}"},
+                "node": {"id": d.type_id, "type": "DecisionType", "name": f"D-{d.id}: {d.summary}"},
             })
     return gaps
 
@@ -97,11 +121,11 @@ def to_dict(decision, types, paused):
     return {
         **{f: getattr(decision, f) for f in fields},
         "type": {"id": kind["id"], "name": kind["name"]},
-        "agent_name": next((a["name"] for a in kind["agents"] if a["id"] == decision.agent_id), decision.agent_id),
-        "policy": kind["policy"],
-        "approver": kind["approver"],
-        "outcomes": kind["outcomes"],
-        "low_confidence": decision.confidence < LOW_CONFIDENCE,
-        "evidence": [{**e, "provided": e["id"] in decision.evidence} for e in kind["evidence"]],
+        "agent_name": (_agent(decision, kind) or {"name": decision.agent_id})["name"],
+        "policy": kind["policy"] and {k: kind["policy"][k] for k in ("id", "name", "version")},
+        "approver": _approver(decision, kind),
+        "low_confidence": _low_confidence(decision, kind),
+        "evidence": decision.evidence,
+        "missing_evidence": _missing(decision, kind),
         "paused_by_incident": paused.get(decision.type_id) if decision.status == "pending" else None,
     }

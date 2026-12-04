@@ -1,8 +1,9 @@
-"""Check the seed file, gap rules and incidents. Everything is rolled back, so live data is untouched.
+"""Check the example org, gap rules, registry, incidents and decisions. Everything is rolled back, so live data is untouched.
 
 docker compose -f deploy/docker-compose.yml exec api python -m outcomeops.check
 """
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
@@ -15,8 +16,8 @@ from .incidents import (
     DEMO_CLOCK, Conflict, NotApprover, advance, approve, open_incident, resolve, resolve_manually, to_dict,
 )
 from .models import Decision
-from .seed import DEMO_ORG, LABELS
-from .seed.decisions import seed_decisions
+
+EXAMPLE = Path(__file__).with_name("example_org.yaml").read_text()
 
 COUNTS = {"Team": 6, "Person": 10, "Agent": 4, "Outcome": 4, "Dependency": 6, "FailureMode": 5}
 SEED_GAPS = {
@@ -24,7 +25,7 @@ SEED_GAPS = {
     ("no_escalation_path", "fm-contract"),
     ("no_playbook", "fm-contract"),
     ("escalation_ends_at_team", "fm-pricing"),
-    ("no_policy_approver", "decision-grant"),
+    ("no_policy_approver", "grant"),
 }
 
 # failure: (outcome owners, responder, route, playbook approver, SLA)
@@ -48,6 +49,18 @@ def answers(tx, failure):
     )
 
 
+def load(tx, source=EXAMPLE):
+    return registry.import_org(tx, registry.parse_org(source))
+
+
+def refused(error, action, *args):
+    try:
+        action(*args)
+    except error as e:
+        return str(e)
+    raise AssertionError(f"accepted {args}")
+
+
 def found(tx):
     return {(g["rule"], g["node"]["id"]) for g in scan(tx)["gaps"]}
 
@@ -55,19 +68,48 @@ def found(tx):
 with graph, graph.session() as session, session.begin_transaction() as tx:
     tx.run("MATCH (n) DETACH DELETE n").consume()
     assert scan(tx) == {"coverage": None, "checks": 0, "gaps": []}
-    tx.run(DEMO_ORG).consume()
+    load(tx)
 
     for label, want in COUNTS.items():
         got = tx.run(f"MATCH (n:{label}) RETURN count(n) AS n").single()["n"]
         assert got == want, f"{label}: expected {want}, got {got}"
 
-    # A typo'd variable in CREATE silently makes a blank node; this catches it.
-    blank = tx.run(
-        "MATCH (n) WHERE n.id IS NULL OR n.name IS NULL OR NOT labels(n)[0] IN $labels "
-        "RETURN count(n) AS n", labels=LABELS,
-    ).single()["n"]
-    assert blank == 0, f"{blank} nodes lack an id, name or known label"
+    # Importing again changes nothing; one edit changes one thing.
+    assert load(tx) == []
+    assert [c[:2] for c in load(tx, EXAMPLE.replace("title: VP Sales", "title: CRO"))] == [("person-maya", "edited")]
+    load(tx)
 
+    # Changed rules need a higher version. The old version stays.
+    looser = EXAMPLE.replace("max_value: 20", "max_value: 25")
+    assert "higher version" in refused(registry.Invalid, load, tx, looser)
+    v2 = looser.replace("name: Discount Policy\n    version: 1", "name: Discount Policy\n    version: 2")
+    assert [c[:2] for c in load(tx, v2)] == [("policy-discount", "edited")]
+    versions = tx.run("MATCH (:Policy {id: 'policy-discount'})-[:HAS_VERSION]->(v) RETURN v.version, v.rules ORDER BY v.version").values()
+    assert [v for v, _ in versions] == [1, 2] and '"max_value": 20' in versions[0][1], versions
+    assert "higher version" in refused(registry.Invalid, load, tx)
+    assert registry.problems(tx) == []
+
+    # Every mistake in a file is reported at once, by name.
+    for source, want in [
+        ("people: [{id: a, name: A, title: T}]\nteams: [{id: a, name: A}, {id: b, name: B, lead: nope}]",
+         ["teams a: this id is used more than once", "teams b, lead: no Person with id nope"]),
+        ("failure_modes: [{id: f, name: F, source: nope}]", ["failure_modes f, source: no Dependency or Agent with id nope"]),
+        ("teams: [{id: person-maya, name: A}]", ["teams person-maya: this id already belongs to a Person"]),
+    ]:
+        message = refused(registry.Invalid, load, tx, source)
+        assert message == "; ".join(want), message
+    for source, want in [
+        ("teams: [{id: t, name: T, leed: x}]", "teams t, leed: Extra inputs are not permitted"),
+        ("teams: [{name: T}]", "teams #1, id: Field required"),
+        ("- a\n- b", "file: "), ("a: &x [1]\nb: *x", "aliases"), ("a: [", "Not valid YAML"), (b"\xff\xfe\xff", "Not valid YAML"),
+    ]:
+        message = refused(registry.Invalid, registry.parse_org, source)
+        assert want in message, message
+    load(tx, "decision_types: [{id: rollback, name: Rollback}]\npolicies: [{id: p2, name: P2, governs: rollback, rules: {max_value: 1}}]")
+    assert len(registry.problems(tx)) == 3, registry.problems(tx)  # two policies, unknown evidence, no value field
+
+    tx.run("MATCH (n) DETACH DELETE n").consume()
+    load(tx)
     result = scan(tx)
     assert found(tx) == SEED_GAPS, found(tx)
     assert (result["checks"], result["coverage"]) == (37, 86), result
@@ -80,7 +122,7 @@ with graph, graph.session() as session, session.begin_transaction() as tx:
 
     # Fallbacks for a failure with no route: outcome route, then owning team, then nobody.
     assert resolve(tx, "fm-contract")["route_from"] == "owning_team"
-    tx.run("MATCH (:Dependency {id: 'dep-contract'})-[r:OWNED_BY]->() DELETE r").consume()
+    tx.run("MATCH (:Dependency {id: 'dep-contract'})<-[r:OWNS_DEPENDENCY]-() DELETE r").consume()
     r = resolve(tx, "fm-contract")
     assert (r["responder"], r["route_from"]) == (None, None), r
     tx.run(
@@ -97,13 +139,15 @@ with graph, graph.session() as session, session.begin_transaction() as tx:
 
     # Cases the seed doesn't contain: each edit must add exactly one gap.
     for edit, gap in [
-        ("MATCH (:Outcome {id: 'outcome-deal'})-[r:ACCOUNTABLE_TO]->() DELETE r",
+        ("MATCH (:Outcome {id: 'outcome-deal'})<-[r:OWNS_OUTCOME]-() DELETE r",
          ("no_outcome_owner", "outcome-deal")),
-        ("MATCH (o:Outcome {id: 'outcome-gdpr'}), (p:Person {id: 'person-sam'}) CREATE (o)-[:ACCOUNTABLE_TO]->(p)",
+        ("MATCH (o:Outcome {id: 'outcome-gdpr'}), (p:Person {id: 'person-sam'}) CREATE (o)<-[:OWNS_OUTCOME]-(p)",
          ("no_outcome_owner", "outcome-gdpr")),
-        ("MATCH (:Decision {id: 'decision-discount'})-[r:BASED_ON]->() DELETE r",
-         ("no_policy_approver", "decision-discount")),
-        ("MATCH (:Playbook {id: 'playbook-dw'})-[r:APPROVER]->() DELETE r",
+        ("MATCH (:DecisionType {id: 'discount'})<-[r:GOVERNS]-() DELETE r",
+         ("no_policy_approver", "discount")),
+        ("MATCH (:Team {id: 'team-platform'})<-[r:LEADS_TEAM]-() DELETE r",  # its policy says team_lead
+         ("no_policy_approver", "rollback")),
+        ("MATCH (:FailureMode {id: 'fm-dw'})-[:RECOVERED_BY]->(p)-[r:APPROVER]->() SET p.id = 'playbook-dw' DELETE r",
          ("no_playbook_approver", "playbook-dw")),
         ("MATCH (o:Outcome {id: 'outcome-access'}), (t:Team {id: 'team-it'}) "
          "CREATE (o)-[:AT_RISK_TRIGGERS]->(:EscalationPath {id: 'x', name: 'x'})-[:ROUTES_TO {level: 1, after_min: 0}]->(t)",
@@ -115,39 +159,35 @@ with graph, graph.session() as session, session.begin_transaction() as tx:
 
     # Fixing a gap clears it.
     tx.run(
-        "MATCH (e:EscalationPath {id: 'path-pricing'}), (p:Person {id: 'person-nina'}) "
+        "MATCH (:FailureMode {id: 'fm-pricing'})-[:TRIGGERS]->(e), (p:Person {id: 'person-nina'}) "
         "CREATE (e)-[:ROUTES_TO {level: 2, after_min: 15}]->(p)"
     ).consume()
     assert ("escalation_ends_at_team", "fm-pricing") not in found(tx)
 
     # Fixing every seeded gap through the registry reaches 100%.
     tx.run("MATCH (n) DETACH DELETE n").consume()
-    tx.run(DEMO_ORG).consume()
+    load(tx)
     registry.set_link(tx, "agents", "team", "agent-access", "team-people")
-    registry.set_link(tx, "policies", "approver", "policy-least-privilege", "person-daniel")
+    registry.set_policy_approver(tx, "policy-least-privilege", "team_lead")
     registry.set_route(tx, "failure-modes", "fm-contract", [
-        {"target_id": "team-revops", "after_min": 0}, {"target_id": "person-nina", "after_min": 15},
+        {"to": "team-revops", "after_min": 0}, {"to": "person-nina", "after_min": 15},
     ])
     before, after = registry.set_route(tx, "failure-modes", "fm-pricing", [
-        {"target_id": "team-revops", "after_min": 0}, {"target_id": "person-maya", "after_min": 30},
+        {"to": "team-revops", "after_min": 0}, {"to": "person-maya", "after_min": 30},
     ])
-    assert ([s["id"] for s in before], [s["id"] for s in after]) == (["team-revops"], ["team-revops", "person-maya"])
-    registry.set_playbook(tx, "fm-contract", "Manual contract flow", 30, "person-nina")
+    assert ([s["to"] for s in before], [s["to"] for s in after]) == (["team-revops"], ["team-revops", "person-maya"])
+    registry.set_playbook(tx, "fm-contract", {"name": "Manual flow", "duration_min": 30, "approver": "person-nina"})
     assert (scan(tx)["coverage"], found(tx)) == (100, set())
     assert answers(tx, "fm-contract") == (["maya"], "team-revops", ["team-revops", "person-nina"], "nina", 240)
 
     # Links are replaced, not added to, and replaced routes and playbooks leave nothing behind.
     before, after = registry.set_link(tx, "outcomes", "owner", "outcome-deal", "person-sam")
     assert (before[0]["id"], after[0]["id"]) == ("person-maya", "person-sam") and found(tx) == set()
-    registry.set_playbook(tx, "fm-contract", "Second version", 20, "person-nina")
+    registry.set_playbook(tx, "fm-contract", {"name": "Second", "duration_min": 20, "approver": "person-nina"})
     orphans = tx.run("MATCH (n:EscalationPath|Playbook) WHERE NOT EXISTS { (n)<--() } RETURN count(n) AS n").single()["n"]
     assert orphans == 0, orphans
     for args in [("agents", "team", "agent-nope", "team-it"), ("agents", "team", "agent-sre", "person-sam")]:
-        try:
-            registry.set_link(tx, *args)
-        except registry.NotFound:
-            continue
-        raise AssertionError(f"accepted {args}")
+        refused(registry.NotFound, registry.set_link, tx, *args)
 
     # A new branch built from scratch resolves like the seeded ones.
     def add(kind, **values):
@@ -155,12 +195,12 @@ with graph, graph.session() as session, session.begin_transaction() as tx:
         registry.save(tx, kind, node_id, {"name": kind, **values}, create=True)
         return node_id
 
-    team = add("teams")
-    person = add("people", title="Lead", team=team)
+    team = add("teams", lead=None)
+    person = add("people", title="Lead")
     dependency = add("dependencies", team=team)
     outcome = add("outcomes", criticality="P3", sla_min=90, owner=person, dependencies=[dependency, "dep-crm"])
     agent = add("agents", team=team)
-    add("decision-types", agent=agent, policy=add("policies", approver=person), outcomes=[outcome], evidence=[])
+    add("decision-types", agents=[agent], outcomes=[outcome], evidence_kinds=[], value_field=None)
     for source in (dependency, agent):
         r = resolve(tx, add("failure-modes", source=source))
         assert ([o["id"] for o in r["outcomes"]], r["responder"]["id"], r["sla_min"]) == ([outcome], team, 90), r
@@ -168,14 +208,9 @@ with graph, graph.session() as session, session.begin_transaction() as tx:
     # Editing replaces the listed links and keeps the rest.
     registry.save(tx, "failure-modes", "fm-dw", {"name": "Renamed", "source": "dep-crm"})
     r = resolve(tx, "fm-dw")
-    assert (r["failure"]["name"], r["source"]["id"], r["playbook"]["id"]) == ("Renamed", "dep-crm", "playbook-dw"), r
+    assert (r["failure"]["name"], r["source"]["id"], r["playbook"]["duration_min"]) == ("Renamed", "dep-crm", 45), r
     assert [s["id"] for s in r["route"]] == ["team-data", "person-tom"]
-    try:
-        registry.save(tx, "people", "person-sam", {"name": "Sam", "title": "x", "team": "person-tom"})
-    except registry.NotFound:
-        pass
-    else:
-        raise AssertionError("accepted a person as a team")
+    refused(registry.NotFound, registry.save, tx, "teams", "team-it", {"name": "IT", "lead": "team-data"})
 
     tx.rollback()
 # Incidents. Made-up failure ids avoid clashing with real open incidents.
@@ -201,13 +236,6 @@ with Session(engine) as session:
 
     def kinds(incident):
         return [e.kind for e in incident.events[3:]]
-
-    def refused(error, action, *args):
-        try:
-            action(*args)
-        except error:
-            return True
-        return False
 
     # Escalates once at 20 min, then stops. Only the approver can approve, once.
     advance(incident, at(incident, 19))
@@ -253,11 +281,21 @@ with Session(engine) as session:
     # Decisions. Start again with only the sample ones and no active incident.
     session.execute(text("UPDATE incidents SET status = 'resolved'"))
     session.expire_all()
-    seed_decisions(session, types)
-    seed_decisions(session, types)  # must not add them twice
     now = datetime.now(timezone.utc)
+    for id_, type_id, agent_id, confidence, evidence, approved_by in [
+        (1035, "discount", "agent-pricing", 0.81, ["win_loss_history", "competitor_quote"], "person-nina"),
+        (1037, "grant", "agent-access", 0.64, ["role_catalogue_match"], None),
+        (1039, "rollback", "agent-sre", 0.91, ["error_rate_graph", "deploy_diff"], None),
+        (1041, "deletion", "agent-privacy", 0.97, ["verified_identity", "request_record"], None),
+        (1042, "discount", "agent-pricing", 0.58, ["win_loss_history"], None),
+    ]:
+        session.add(Decision(
+            id=id_, type_id=type_id, agent_id=agent_id, summary="x", confidence=confidence, evidence=evidence,
+            status="approved" if approved_by else "pending", proposed_at=now,
+            decided_by=approved_by, decided_at=now if approved_by else None,
+        ))
+    session.flush()
     by_id = {d.id: d for d in session.query(Decision)}
-    assert sorted(by_id) == [1035, 1036, 1037, 1039, 1041, 1042]
     assert decisions.risky_approvals(session, types, now) == []
 
     def decide(id_, verdict, person):
@@ -268,6 +306,8 @@ with Session(engine) as session:
 
     assert refused(NotApprover, decide, 1042, "approved", "person-maya")
     assert refused(Conflict, decide, 1037, "approved", "person-daniel")  # policy has no approver
+    assert "Ravi Shah" in refused(NotApprover, decide, 1039, "approved", "person-lena")  # lead of the agent's team
+    decide(1039, "approved", "person-ravi")
 
     # An incident on the same outcome pauses approval, not rejection, until it is resolved.
     incident, _ = open_incident(session, routed)
@@ -275,7 +315,7 @@ with Session(engine) as session:
         "Paused decision D-1041 (Data deletion)", "Paused decision D-1042 (Discount approval)",
     ]
     assert refused(Conflict, decide, 1042, "approved", "person-nina")
-    decide(1041, "rejected", "person-arjun")
+    decide(1041, "rejected", "person-arjun")  # owner of the outcome
     resolve_manually(incident, "Tom Weber", now)
     session.flush()
     decide(1042, "approved", "person-nina")
@@ -287,10 +327,10 @@ with Session(engine) as session:
     assert [g["node"]["name"][:6] for g in risky] == ["D-1042"], risky
     assert decisions.risky_approvals(session, types, now + timedelta(days=31)) == []
 
-    assert proposal("decision-rollback", "agent-sre", ["evidence-error-rate"]).id > 1042
-    assert refused(decisions.InvalidDecision, proposal, "decision-nope", "agent-sre", [])
-    assert refused(decisions.InvalidDecision, proposal, "decision-rollback", "agent-pricing", [])
-    assert refused(decisions.InvalidDecision, proposal, "decision-rollback", "agent-sre", ["evidence-win-loss"])
+    assert proposal("rollback", "agent-sre", ["error_rate_graph"]).status == "pending"
+    refused(decisions.InvalidDecision, proposal, "nope", "agent-sre", [])
+    refused(decisions.InvalidDecision, proposal, "rollback", "agent-pricing", [])
+    refused(decisions.InvalidDecision, proposal, "rollback", "agent-sre", ["win_loss_history"])
     session.rollback()
 
-print("seed, gap rules, registry, incidents and decisions ok")
+print("example org, gap rules, registry, incidents and decisions ok")

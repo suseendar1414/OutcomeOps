@@ -1,8 +1,9 @@
 import type { ReactNode } from 'react'
+import { ImportOrg } from '../ImportOrg'
 import { useDecisions, useGaps, useGraph, useIncidents, type IncidentSummary } from '../api'
 import { Card, Empty, ErrorNote, Pill, formatMinutes, minutesBetween, useNow } from '../ui'
 
-export function Overview() {
+export function Overview({ actAs }: { actAs: string }) {
   const graph = useGraph()
   const gaps = useGaps()
   const decisions = useDecisions()
@@ -11,11 +12,26 @@ export function Overview() {
     return <ErrorNote error={gaps.error ?? decisions.error} />
 
   const { nodes, edges } = graph.data
+  if (nodes.length === 0)
+    return (
+      <>
+        <h1>Bring your own org</h1>
+        <p className="mt-1.5 mb-6 max-w-2xl text-muted">
+          OutcomeOps needs to know who owns what. Import your teams, people, agents, outcomes, dependencies and policies
+          from one YAML file, or add them by hand in the{' '}
+          <a href="#registry" className="font-semibold text-ink underline">
+            Registry
+          </a>
+          .
+        </p>
+        <ImportOrg actAs={actAs} offerExample />
+      </>
+    )
   const count = (type: string) => nodes.filter((n) => n.type === type).length
   const outcomes = nodes.filter((n) => n.type === 'Outcome')
   const ownerOf = (id: string) => {
-    const edge = edges.find((e) => e.type === 'ACCOUNTABLE_TO' && e.source === id)
-    return nodes.find((n) => n.id === edge?.target)
+    const edge = edges.find((e) => e.type === 'OWNS_OUTCOME' && e.target === id)
+    return nodes.find((n) => n.id === edge?.source)
   }
   const active = incidents.data.incidents.filter((i) => i.status !== 'resolved')
   const resolved = incidents.data.incidents.filter((i) => i.status === 'resolved').slice(0, 3)
