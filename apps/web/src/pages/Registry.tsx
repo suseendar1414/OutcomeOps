@@ -123,6 +123,11 @@ export function Registry({ kind: param, item, actAs }: Props) {
               <div className="min-w-0">
                 <b>{n.name}</b>
                 <div className="text-sm text-muted">{describe(n, kind, g)}</div>
+                {!['decision-types', 'failure-modes'].includes(kindId) && (
+                  <a href={`#blast-radius/${n.id}`} className="text-sm underline">
+                    What it touched
+                  </a>
+                )}
               </div>
               <a
                 href={item === n.id ? `#registry/${kindId}` : `#registry/${kindId}/${n.id}`}

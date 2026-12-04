@@ -1,7 +1,8 @@
-// Decisions for display: all, the one with $id, or those on $subject. The rules that judged a decision are frozen;
+// Decisions for display: all, or only those matching the parameters that are set. The rules that judged a decision are frozen;
 // who may approve it follows the policy and owner links as they are now.
 MATCH (a:Agent)-[:PROPOSES]->(x:Decision)-[:OF_TYPE]->(d:DecisionType)
-WHERE ($id IS NULL OR x.id = $id)
+WHERE ($ids IS NULL OR x.id IN $ids)
+  AND ($status IS NULL OR x.status = $status)
   AND ($subject IS NULL OR EXISTS { (x)-[:ON_SUBJECT]->(:Subject {id: $subject}) })
 WITH a, x, d ORDER BY x.status = 'pending' DESC, x.number DESC LIMIT 200
 MATCH (x)-[:TARGETS_OUTCOME]->(o:Outcome)

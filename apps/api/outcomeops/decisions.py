@@ -68,6 +68,9 @@ def evaluate(tx, p, paused, now):
         raise InvalidDecision(f"Unknown evidence for {kind['name']}: {', '.join(sorted(unknown))}")
     if p.value is not None and kind["value_field"] is None:
         raise InvalidDecision(f"{kind['name']} does not take a value")
+    known = tx.run("MATCH (d:Dependency) WHERE d.id IN $ids RETURN d.id", ids=p.invokes).value()
+    if set(p.invokes) - set(known):
+        raise InvalidDecision(f"Unknown dependencies: {', '.join(sorted(set(p.invokes) - set(known)))}")
 
     rules = json.loads(policy["rules"]) if policy else {}
     gated = policy is None or policy["gated"]
@@ -75,7 +78,7 @@ def evaluate(tx, p, paused, now):
     missing = [e for e in rules.get("required_evidence", []) if e not in given]
     low = p.confidence < rules.get("min_confidence", 0)
     cumulative, history, exposure = rules.get("cumulative"), [], None
-    block, escalate, notify = [], [], []
+    block, escalate, notify, collides_with = [], [], [], []
 
     if policy is None:
         block.append(f"No policy governs {kind['name']}")
@@ -100,6 +103,7 @@ def evaluate(tx, p, paused, now):
                 "window_days": cumulative["window_days"], "decisions": [h["decision"]["id"] for h in counted],
             }
             if total > cumulative["max_total"]:
+                collides_with = exposure["decisions"]
                 who = ", ".join(sorted({f"{h['agent_name']} ({h['team'] or 'no team'})" for h in counted}))
                 escalate.append(
                     f"{p.subject.external_id} would reach {_number(total)} {unit} in {cumulative['window_days']} days, "
@@ -144,6 +148,7 @@ def evaluate(tx, p, paused, now):
         "version_id": policy and policy["version_id"],
         "policy_version": policy and policy["version"],
         "outcome_id": outcome["id"],
+        "collides_with": collides_with,
     }
 
 
@@ -163,7 +168,7 @@ def propose(session, tx, p, now):
     if request_key:
         earlier = tx.run("MATCH (x:Decision {request_key: $key}) RETURN x.id AS id", key=request_key).single()
         if earlier:
-            return read(tx, paused_outcomes(session), earlier["id"])[0], False
+            return read(tx, paused_outcomes(session), [earlier["id"]])[0], False
 
     paused = paused_outcomes(session)
     answer, record = evaluate(tx, p, paused, now)
@@ -184,16 +189,15 @@ def propose(session, tx, p, now):
     ).consume()
 
     def link(rel, label, ids):
-        made = tx.run(
-            f"MATCH (x:Decision {{id: $id}}), (t:{label}) WHERE t.id IN $ids CREATE (x)-[:{rel}]->(t) RETURN t.id",
+        tx.run(
+            f"MATCH (x:Decision {{id: $id}}), (t:{label}) WHERE t.id IN $ids CREATE (x)-[:{rel}]->(t)",
             id=decision_id, ids=ids,
-        ).value()
-        if len(made) != len(set(ids)):
-            raise InvalidDecision(f"Unknown {label}: {', '.join(sorted(set(ids) - set(made)))}")
+        ).consume()
 
     link("EVALUATED_BY", "PolicyVersion", [record["version_id"]] if record["version_id"] else [])
     link("ON_SUBJECT", "Subject", [p.subject.id] if p.subject else [])
     link("INVOKES", "Dependency", p.invokes)
+    link("COLLIDES_WITH", "Decision", record["collides_with"])
     for e in p.evidence:
         blob_ref = None
         if e.payload is not None:
@@ -210,7 +214,7 @@ def propose(session, tx, p, now):
         "proposal": proposal, "verdict": answer["verdict"], "reasons": answer["reasons"], "policy": answer["policy"],
         "exposure": answer["context"]["exposure"],
     })
-    return {**read(tx, paused, decision_id)[0], "verdict": answer["verdict"], "notify": answer["notify"]}, True
+    return {**read(tx, paused, [decision_id])[0], "verdict": answer["verdict"], "notify": answer["notify"]}, True
 
 
 def _log(session, decision_id, at, kind, actor, detail):
@@ -221,7 +225,7 @@ def decide(session, tx, decision_id, verdict, person_id, reason, now):
     """Approve or reject a pending decision. None if it doesn't exist."""
     tx.run("MATCH (x:Decision {id: $id}) SET x.id = x.id", id=decision_id).consume()  # lock it
     paused = paused_outcomes(session)
-    found = read(tx, paused, decision_id)
+    found = read(tx, paused, [decision_id])
     if not found:
         return None
     [decision] = found
@@ -241,13 +245,13 @@ def decide(session, tx, decision_id, verdict, person_id, reason, now):
         id=decision_id, person=person_id, status=verdict, now=now, reason=reason,
     ).consume()
     _log(session, decision_id, now, verdict, person_id, {"reason": reason})
-    return read(tx, paused, decision_id)[0]
+    return read(tx, paused, [decision_id])[0]
 
 
-def read(tx, paused, decision_id=None, subject_id=None):
-    """Decisions as the API shows them: one, those on a subject, or all. Pending first in line for the 200 limit."""
+def read(tx, paused, ids=None, subject_id=None, status=None):
+    """Decisions as the API shows them, filtered by whatever is given. At most 200, pending first in line."""
     result = []
-    for row in tx.run(DECISIONS, id=decision_id, subject=subject_id):
+    for row in tx.run(DECISIONS, ids=ids, subject=subject_id, status=status):
         x, agent, outcome = dict(row["decision"]), row["agent"], row["outcome"]
         pending = x["status"] == "pending"
         result.append({
@@ -271,7 +275,7 @@ def read(tx, paused, decision_id=None, subject_id=None):
 
 def detail(tx, paused, decision_id):
     """One decision with its evidence and the rules that judged it. None if it doesn't exist."""
-    found = read(tx, paused, decision_id)
+    found = read(tx, paused, [decision_id])
     if not found:
         return None
     extra = tx.run(

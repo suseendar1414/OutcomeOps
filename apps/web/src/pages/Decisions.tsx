@@ -30,7 +30,7 @@ export function Decisions({ actAs }: { actAs: string }) {
   )
 }
 
-function DecisionTable({ decisions, actAs }: { decisions: Decision[]; actAs?: string }) {
+export function DecisionTable({ decisions, actAs }: { decisions: Decision[]; actAs?: string }) {
   return (
     <div className="overflow-x-auto rounded-xl border border-line p-2">
       <table className="w-full min-w-[960px] text-left text-sm">
@@ -245,7 +245,11 @@ export function DecisionPage({ id, actAs }: { id: string; actAs: string }) {
             )}
             {d.rules && d.policy && (
               <p className="mt-4 text-sm text-muted">
-                Judged by {d.policy.name} v{d.policy.version}: {describeRules(d.rules).join(' · ') || 'no limits'}
+                Judged by{' '}
+                <a href={`#blast-radius/${encodeURIComponent(`${d.policy.id}@${d.policy.version}`)}`} className="underline">
+                  {d.policy.name} v{d.policy.version}
+                </a>
+                : {describeRules(d.rules).join(' · ') || 'no limits'}
               </p>
             )}
             {d.status === 'pending' && (

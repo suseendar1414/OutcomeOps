@@ -310,7 +310,10 @@ function BlastRadius({ incident: i }: { incident: Incident }) {
         ))}
       </ul>
       <p className="mt-2 text-sm text-muted">
-        {owners} owner{owners === 1 ? '' : 's'} affected by one {source.type.toLowerCase()} failure.
+        {owners} owner{owners === 1 ? '' : 's'} affected by one {source.type.toLowerCase()} failure.{' '}
+        <a href={`#blast-radius/${source.id}`} className="font-semibold text-ink underline">
+          See everything {source.name} touched
+        </a>
       </p>
     </Card>
   )

@@ -86,6 +86,29 @@ export type Subject = {
   }[]
 }
 
+export type BlastRadius = {
+  node: Ref & { type: string }
+  statuses: Partial<Record<Decision['status'], number>>
+  decisions: Decision[]
+  outcomes: (Ref & { owner: Person | null; decisions: number })[]
+  subjects: { id: string; kind: string; external_id: string; decisions: number }[]
+  teams: (Ref & { lead: Person | null; decisions: number })[]
+  tell: Person[]
+  policy_versions: { id: string; version: number; current: boolean; decisions: number }[]
+}
+
+export type Bottlenecks = {
+  window_days: number
+  policies: (Ref & { escalated: number; total: number })[]
+  approvers: (Person & {
+    decided: number
+    average_min: number | null
+    waiting: number
+    longest_wait_min: number | null
+  })[]
+  collisions: { teams: Ref[]; count: number }[]
+}
+
 export type Rules = {
   max_value?: number
   cumulative?: { window_days: number; max_total: number }
@@ -177,6 +200,19 @@ export const useSubject = (id: string) =>
   useQuery({
     queryKey: ['decisions', 'subject', id],
     queryFn: () => request<Subject>(`/subjects?id=${encodeURIComponent(id)}`),
+    refetchInterval: 5000,
+  })
+
+export const useBlastRadius = (id: string) =>
+  useQuery({
+    queryKey: ['decisions', 'blast', id],
+    queryFn: () => request<BlastRadius>(`/blast-radius?id=${encodeURIComponent(id)}`),
+  })
+
+export const useBottlenecks = () =>
+  useQuery({
+    queryKey: ['decisions', 'bottlenecks'],
+    queryFn: () => request<Bottlenecks>('/bottlenecks'),
     refetchInterval: 5000,
   })
 

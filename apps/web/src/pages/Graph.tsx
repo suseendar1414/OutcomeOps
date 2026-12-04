@@ -261,6 +261,11 @@ function Details({ node, g, gaps }: { node: GraphNode; g: Index; gaps: Gap[] }) 
           </>
         )}
       </dl>
+      {node.type !== 'FailureMode' && (
+        <a href={`#blast-radius/${node.id}`} className="mt-3 inline-block text-sm font-semibold underline">
+          See everything it touched
+        </a>
+      )}
       <ul className="mt-3 grid gap-1 border-t border-line pt-3 text-sm">
         {related.map((r) => (
           <li key={r.label + r.id}>

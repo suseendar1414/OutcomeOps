@@ -1,5 +1,6 @@
 import { lazy, Suspense, useState, useSyncExternalStore } from 'react'
 import { useGaps, useGraph, useIncidents } from './api'
+import { BlastRadiusPage } from './pages/BlastRadius'
 import { DecisionPage, Decisions, SubjectPage } from './pages/Decisions'
 import { Gaps } from './pages/Gaps'
 import { IncidentPage } from './pages/Incident'
@@ -33,8 +34,10 @@ const useHash = () =>
 
 export function App() {
   const [page, param, item] = useHash().split('/')
-  const isSubject = page === 'subjects' && !!param // reached from a decision, so it sits under Decisions
-  const view = isSubject ? 'decisions' : NAV.some(([key]) => key === page) ? page : 'overview'
+  // Pages reached from others sit under the menu item they belong to.
+  const isSubject = page === 'subjects' && !!param
+  const isBlast = page === 'blast-radius'
+  const view = isSubject ? 'decisions' : isBlast ? 'graph' : NAV.some(([key]) => key === page) ? page : 'overview'
   const incidents = useIncidents()
   const graph = useGraph()
   const gaps = useGaps()
@@ -101,6 +104,8 @@ export function App() {
           <ErrorNote error={incidents.error ?? graph.error} />
           {view === 'incident' ? (
             <IncidentPage key={incidentId} id={incidentId} loading={incidents.isPending} demoClock={clock} actAs={actAs} />
+          ) : isBlast ? (
+            <BlastRadiusPage id={param && decodeURIComponent(param)} />
           ) : view === 'graph' ? (
             <Suspense>
               <GraphPage selected={param} />

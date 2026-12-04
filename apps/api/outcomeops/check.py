@@ -9,7 +9,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
-from . import decisions, registry
+from . import analytics, decisions, registry
 from .db import engine, graph
 from .gaps import scan
 from .incidents import (
@@ -250,6 +250,17 @@ with graph, graph.session() as session, session.begin_transaction() as tx:
         assert [n["id"] for n in ahead["notify"]] == ["person-nina", "person-maya"]  # approver, then the other team's lead
         assert ahead["context"]["exposure"]["decisions"] == [first["id"]]
 
+        # What one agent touched, who to tell, and where things are stuck.
+        radius = analytics.blast_radius(tx, {}, "agent-renewals")
+        assert [d["id"] for d in radius["decisions"]] == [second["id"]] and [t["id"] for t in radius["teams"]] == ["team-success"]
+        assert [(s["id"], s["decisions"]) for s in radius["subjects"]] == [("customer:acme", 1)]
+        assert [p["id"] for p in radius["tell"]] == ["person-maya", "person-omar"]  # outcome owner, team lead
+        stuck = analytics.bottlenecks(tx, now + timedelta(minutes=10 / DEMO_CLOCK))
+        assert [(p["id"], p["escalated"], p["total"]) for p in stuck["policies"]] == [("policy-discount", 1, 2)]
+        assert [[t["id"] for t in c["teams"]] + [c["count"]] for c in stuck["collisions"]] == [["team-revops", "team-success", 1]]
+        [nina] = stuck["approvers"]
+        assert (nina["id"], nina["waiting"], round(nina["longest_wait_min"]), nina["decided"]) == ("person-nina", 1, 10, 0)
+
         # Pending counts towards the limit, rejected doesn't; other customers and old decisions don't either.
         assert propose(value=1)["status"] == "pending"
         assert propose(value=12, subject="other")["status"] == "approved"
@@ -261,6 +272,7 @@ with graph, graph.session() as session, session.begin_transaction() as tx:
         assert third["reasons"] == ["21 percent is over the limit of 20 per decision"], third["reasons"]
         refused(NotApprover, decide, third, "approved", "person-maya")
         assert decide(third, "rejected", "person-nina")["status"] == "rejected"
+        assert analytics.bottlenecks(tx, now)["approvers"][0]["decided"] == 1
         refused(Conflict, decide, third, "approved", "person-nina")
         assert propose(value=20, subject="third")["status"] == "approved"
 
@@ -279,6 +291,7 @@ with graph, graph.session() as session, session.begin_transaction() as tx:
         # Invalid proposals record nothing.
         for kwargs in [{"agent_id": "agent-sre"}, {"outcome_id": "outcome-gdpr"}, {"evidence": ["tea_leaves"]}, {"invokes": ["nope"]}]:
             refused(decisions.InvalidDecision, lambda: propose(value=5, subject="invalid", **kwargs))
+            refused(decisions.InvalidDecision, lambda: decisions.preflight(tx, proposal(value=5, **kwargs), {}, now))
         refused(decisions.InvalidDecision, propose, "deletion", 5)  # has no value field
         refused(ValueError, proposal, "discount", -20)
 
@@ -321,6 +334,16 @@ with graph, graph.session() as session, session.begin_transaction() as tx:
         listed = {d["id"]: d for d in decisions.read(tx, {})}
         assert (listed[a["id"]]["policy"]["version"], propose(value=1, subject="v2")["policy"]["version"]) == (1, 2)
         assert listed[second["id"]]["approver"]["id"] == "person-maya"  # rerouted by the new rule
+
+        # Each policy version answers for its own decisions. Rejected and blocked ones touched nothing.
+        v1, v2 = (analytics.blast_radius(tx, {}, f"policy-discount@{n}") for n in (1, 2))
+        assert [len(v["decisions"]) for v in (v1, v2)] == [10, 1], [len(v["decisions"]) for v in (v1, v2)]
+        assert v1["statuses"]["rejected"] == 1 and v1["statuses"]["blocked"] == 3 and third["id"] not in str(v1["decisions"])
+        assert [(v["version"], v["current"]) for v in v1["policy_versions"]] == [(2, True), (1, False)]
+        assert len(analytics.blast_radius(tx, {}, "policy-discount")["decisions"]) == 11
+        for node_id, relies in [("dep-idp", 2), ("team-data", 2), ("person-sam", 2), ("outcome-deal", 1)]:
+            assert len(analytics.blast_radius(tx, {}, node_id)["outcomes"]) == relies, node_id
+        assert analytics.blast_radius(tx, {}, "nope") is None
 
         # Raw payloads stay out of the graph and the log.
         secret = propose(value=1, subject="blob", invokes=["dep-crm"], evidence=[{"kind": "win_loss_history", "payload": {"t": "SECRET"}}, "competitor_quote"])

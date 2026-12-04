@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import { ImportOrg } from '../ImportOrg'
-import { useDecisions, useGaps, useGraph, useIncidents, type IncidentSummary } from '../api'
+import { useBottlenecks, useDecisions, useGaps, useGraph, useIncidents, type IncidentSummary } from '../api'
 import { Card, Empty, ErrorNote, Pill, formatMinutes, minutesBetween, useNow } from '../ui'
 
 export function Overview({ actAs }: { actAs: string }) {
@@ -133,7 +133,74 @@ export function Overview({ actAs }: { actAs: string }) {
           </Card>
         </div>
       </div>
+      <Bottlenecks />
     </>
+  )
+}
+
+const ago = (minutes: number) => (minutes < 1 ? 'under a minute' : formatMinutes(minutes))
+
+function Bottlenecks() {
+  const { data, error } = useBottlenecks()
+  if (!data) return <ErrorNote error={error} />
+  const { policies, approvers, collisions } = data
+  const column = (title: string, empty: string, rows: { key: string; name: ReactNode; detail: string }[]) => (
+    <div>
+      <h3 className="mb-1 text-sm font-semibold text-muted">{title}</h3>
+      {rows.length === 0 && <p className="py-2 text-sm text-muted">{empty}</p>}
+      <ul className="divide-y divide-line">
+        {rows.map((r) => (
+          <li key={r.key} className="py-2">
+            <b>{r.name}</b>
+            <div className="text-sm text-muted">{r.detail}</div>
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
+  return (
+    <div className="mt-5">
+      <Card title={`Where decisions get stuck, last ${data.window_days} days`}>
+        <div className="grid gap-6 md:grid-cols-3">
+          {column(
+            'Policies that escalate most',
+            'Nothing escalated.',
+            policies.map((p) => ({
+              key: p.id,
+              name: (
+                <a href={`#blast-radius/${p.id}`} className="hover:underline">
+                  {p.name}
+                </a>
+              ),
+              detail: `${p.escalated} of ${p.total} decisions needed a person`,
+            })),
+          )}
+          {column(
+            'Slowest approvers',
+            'Nobody has been asked.',
+            approvers.map((a) => ({
+              key: a.id,
+              name: a.name,
+              detail: [
+                a.waiting > 0 && `${a.waiting} waiting, longest ${ago(a.longest_wait_min!)}`,
+                a.decided > 0 && `${a.decided} decided, average ${ago(a.average_min!)}`,
+              ]
+                .filter(Boolean)
+                .join(' · '),
+            })),
+          )}
+          {column(
+            'Teams whose agents collide',
+            'No two teams hit the same limit.',
+            collisions.map((c) => ({
+              key: c.teams.map((t) => t.id).join(),
+              name: c.teams.map((t) => t.name).join(' and '),
+              detail: `${c.count} time${c.count === 1 ? '' : 's'} over a shared limit`,
+            })),
+          )}
+        </div>
+      </Card>
+    </div>
   )
 }
 

@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from . import decisions, registry, schemas
+from . import analytics, decisions, registry, schemas
 from .db import engine, graph, write_both
 from .gaps import order, scan
 from .incidents import (
@@ -278,6 +278,24 @@ def get_decision(decision_id: str):
         )
         log = [{"at": e.at, "kind": e.kind, "actor": e.actor, "detail": e.detail} for e in events]
         return {**decision, "history": log}
+
+
+@app.get("/blast-radius")
+def get_blast_radius(id: str):
+    """What a dependency, agent, policy, policy version, outcome, team or person touched, and who to tell."""
+    with Session(engine) as session:
+        paused = decisions.paused_outcomes(session)
+    with graph.session() as session:
+        found = session.execute_read(analytics.blast_radius, paused, id)
+    if found is None:
+        raise HTTPException(404, "Unknown id")
+    return found
+
+
+@app.get("/bottlenecks")
+def get_bottlenecks():
+    with graph.session() as session:
+        return session.execute_read(analytics.bottlenecks, datetime.now(timezone.utc))
 
 
 @app.get("/evidence/{blob_ref}")
