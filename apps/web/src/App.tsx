@@ -53,7 +53,7 @@ export function App() {
 
   return (
     <div className="min-h-screen md:grid md:grid-cols-[220px_minmax(0,1fr)]">
-      <aside className="flex items-center gap-1 overflow-x-auto bg-ink p-3 text-[#e8ebef] md:flex-col md:items-stretch md:px-3.5 md:py-5">
+      <aside className="flex items-center gap-1 overflow-x-auto bg-ink p-3 text-[#e8ebef] md:sticky md:top-0 md:h-screen md:flex-col md:items-stretch md:px-3.5 md:py-5">
         <div className="px-2.5 text-lg font-extrabold tracking-tight md:pb-4">
           Outcome<span className="text-brand">Ops</span>
         </div>

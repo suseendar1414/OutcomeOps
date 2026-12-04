@@ -15,7 +15,7 @@ Open <http://localhost:8080>, click **Load the example org**, and set **View as*
 
 ## 1. The problem (30 s)
 
-**Overview.** "Five AI agents, run by five different teams. One of them has no team at all. This org scores 87% on accountability, and these five gaps are where things would fall through."
+**Overview.** "Five AI agents: four run by four different teams, and one with no team at all. This org scores 87% on accountability, and these five gaps are where things would fall through."
 
 ## 2. Two agents, one customer (60 s)
 

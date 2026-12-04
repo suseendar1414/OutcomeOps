@@ -13,6 +13,23 @@ Nothing about your business is built in. Teams, agents, outcomes, decision types
 
 ![An incident, with the six answers, recovery, escalation and timeline](docs/images/incident.png)
 
+<details>
+<summary>More screenshots</summary>
+
+A decision that was stopped because another team's agent had already used up most of the limit:
+
+![A decision over a shared limit](docs/images/decision.png)
+
+The accountability graph during an incident. Dashed red boxes have a gap:
+
+![The accountability graph](docs/images/graph.png)
+
+Everything one version of a policy let through, and who to tell:
+
+![The blast radius of a policy version](docs/images/blast-radius.png)
+
+</details>
+
 ## Quick start
 
 You need Docker with Compose v2, and ports 8080, 8000, 7474 and 7687 free.
