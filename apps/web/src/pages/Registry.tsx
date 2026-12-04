@@ -1,6 +1,6 @@
 import { useGraph, type Graph, type GraphNode } from '../api'
 import { ApproverSelect, Options, PlaybookForm, RouteForm, inputClass, onSubmit, useSave } from '../forms'
-import { index, type Index } from '../graph'
+import { describeRules, index, type Index } from '../graph'
 import { ImportOrg } from '../ImportOrg'
 import { Button, ErrorNote } from '../ui'
 
@@ -154,22 +154,18 @@ const describe = (n: GraphNode, kind: Kind, g: Index) =>
         ? `${f.label}: ${linked(n, f, g).map((t) => t.name).join(', ') || 'none'}`
         : `${f.label.split(/ \(|,/)[0]}: ${[n[f.key as 'title'] ?? []].flat().join(', ') || 'none'}`,
     )
-    .concat(kind.type === 'Policy' ? describeRules(g.out(n.id, 'CURRENT')[0], g) : [])
+    .concat(kind.type === 'Policy' ? describeVersion(g.out(n.id, 'CURRENT')[0], g) : [])
     .join(' · ')
 
-function describeRules(v: GraphNode | undefined, g: Index) {
-  if (!v?.rules) return []
-  const { max_value, cumulative, min_confidence, required_evidence } = v.rules
-  return [
-    `Version ${v.version}`,
-    `Approver: ${g.approverOf(v) ?? 'none'}`,
-    v.gated ? 'Checked before it runs' : 'Logged only',
-    max_value != null && `At most ${max_value} each`,
-    cumulative && `At most ${cumulative.max_total} per subject in ${cumulative.window_days} days`,
-    min_confidence != null && `Confidence at least ${min_confidence}`,
-    required_evidence.length > 0 && `Needs ${required_evidence.join(', ')}`,
-  ].filter((part) => typeof part === 'string')
-}
+const describeVersion = (v: GraphNode | undefined, g: Index) =>
+  v?.rules
+    ? [
+        `Version ${v.version}`,
+        `Approver: ${g.approverOf(v) ?? 'none'}`,
+        v.gated ? 'Checked before it runs' : 'Logged only',
+        ...describeRules(v.rules),
+      ]
+    : []
 
 type EditorProps = { kindId: string; node?: GraphNode; graph: Graph; g: Index; actAs: string }
 

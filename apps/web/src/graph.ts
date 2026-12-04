@@ -1,4 +1,4 @@
-import type { Gap, Graph, GraphNode } from './api'
+import type { Gap, Graph, GraphNode, Rules } from './api'
 
 const TEAM_COLOURS = ['#d9822b', '#c2407a', '#6b7d8f', '#0f8f7e', '#8a4fd8', '#2f6fde', '#4d7c0f']
 
@@ -56,3 +56,14 @@ export function gapsByNode(gaps: Gap[], g: Index) {
   }
   return map
 }
+
+/** win_loss_history -> win loss history */
+export const words = (kind: string) => kind.replaceAll('_', ' ')
+
+export const describeRules = ({ max_value, cumulative, min_confidence, required_evidence }: Rules) =>
+  [
+    max_value != null && `At most ${max_value} each`,
+    cumulative && `At most ${cumulative.max_total} per subject in ${cumulative.window_days} days`,
+    min_confidence != null && `Confidence at least ${min_confidence}`,
+    required_evidence.length > 0 && `Needs ${required_evidence.map(words).join(', ')}`,
+  ].filter((part) => typeof part === 'string')

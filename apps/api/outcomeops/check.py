@@ -222,6 +222,8 @@ with graph, graph.session() as session, session.begin_transaction() as tx:
     AGENTS = {"discount": "agent-pricing", "deletion": "agent-privacy", "rollback": "agent-sre", "grant": "agent-access"}
 
     with Session(engine) as pg:
+        # Sequences don't roll back. This one shadows the real one, so the check uses up no decision numbers.
+        pg.execute(text("CREATE TEMP SEQUENCE decision_numbers"))
         pg.execute(text("UPDATE incidents SET status = 'resolved'"))
 
         def proposal(kind="discount", value=None, subject="acme", **changes):
@@ -305,6 +307,12 @@ with graph, graph.session() as session, session.begin_transaction() as tx:
         assert [g["node"]["name"].split(":")[0] for g in decisions.risky_approvals(tx, now)] == [low["id"], logged["id"]]
         assert decisions.risky_approvals(tx, now + timedelta(days=31)) == []
 
+        # A subject's page shows its running total against today's policy.
+        acme = decisions.subject(tx, {}, "customer:acme", now)
+        [total] = acme["totals"]
+        assert (total["total"], total["limit"], len(total["decisions"])) == (34, 30, 3), total
+        assert len(acme["decisions"]) > 3 and decisions.subject(tx, {}, "customer:nope", now) is None
+
         # A retried request counts once. Old decisions keep the policy version that judged them.
         a, created = decisions.propose(pg, tx, proposal(value=2, subject="retry", request_id="r1"), now)
         b, again = decisions.propose(pg, tx, proposal(value=2, subject="retry", request_id="r1"), now)
@@ -315,8 +323,11 @@ with graph, graph.session() as session, session.begin_transaction() as tx:
         assert listed[second["id"]]["approver"]["id"] == "person-maya"  # rerouted by the new rule
 
         # Raw payloads stay out of the graph and the log.
-        propose(value=1, subject="blob", evidence=[{"kind": "win_loss_history", "payload": {"t": "SECRET"}}, "competitor_quote"])
+        secret = propose(value=1, subject="blob", invokes=["dep-crm"], evidence=[{"kind": "win_loss_history", "payload": {"t": "SECRET"}}, "competitor_quote"])
         pg.flush()
+        shown = decisions.detail(tx, {}, secret["id"])
+        assert [bool(e["blob_ref"]) for e in shown["evidence_items"]] == [False, True] and "SECRET" not in str(shown)
+        assert (shown["invokes"][0]["id"], shown["rules"]["max_value"]) == ("dep-crm", 20), shown
         assert pg.scalar(text("SELECT payload->>'t' FROM evidence_blobs ORDER BY created_at DESC, blob_ref LIMIT 1")) == "SECRET"
         assert not pg.scalar(text("SELECT count(*) FROM decision_events WHERE detail::text LIKE '%SECRET%'"))
         pg.rollback()

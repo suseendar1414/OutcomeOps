@@ -54,6 +54,38 @@ export type Decision = {
   paused_by_incident: number | null
 }
 
+export type DecisionDetail = Decision & {
+  evidence_items: { kind: string; summary: string | null; blob_ref: string | null }[]
+  invokes: Ref[]
+  rules: Rules | null
+  history: {
+    at: string
+    kind: Decision['status']
+    actor: string
+    detail: {
+      reasons?: string[]
+      reason?: string | null
+      exposure?: { before: number; after: number; limit: number; window_days: number; decisions: string[] } | null
+    }
+  }[]
+}
+
+export type Subject = {
+  id: string
+  kind: string
+  external_id: string
+  decisions: Decision[]
+  totals: {
+    type: Ref
+    unit: string
+    policy: string
+    total: number
+    limit: number
+    window_days: number
+    decisions: string[]
+  }[]
+}
+
 export type Rules = {
   max_value?: number
   cumulative?: { window_days: number; max_total: number }
@@ -136,6 +168,16 @@ export const useGaps = () =>
   useQuery({
     queryKey: ['gaps'],
     queryFn: () => request<{ coverage: number | null; checks: number; gaps: Gap[] }>('/gaps'),
+  })
+
+export const useDecision = (id: string) =>
+  useQuery({ queryKey: ['decisions', id], queryFn: () => request<DecisionDetail>(`/decisions/${id}`), refetchInterval: 5000 })
+
+export const useSubject = (id: string) =>
+  useQuery({
+    queryKey: ['decisions', 'subject', id],
+    queryFn: () => request<Subject>(`/subjects?id=${encodeURIComponent(id)}`),
+    refetchInterval: 5000,
   })
 
 export const useDecisions = () =>

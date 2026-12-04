@@ -19,7 +19,7 @@ from .gaps import order, scan
 from .incidents import (
     DEMO_CLOCK, Conflict, NotApprover, approve, open_incident, resolve, resolve_manually, summary, tick, to_dict,
 )
-from .models import GraphChange, Incident
+from .models import DecisionEvent, EvidenceBlob, GraphChange, Incident
 
 log = logging.getLogger("uvicorn.error")
 
@@ -110,7 +110,7 @@ class FailureEvent(BaseModel):
     failure_mode_id: str
 
 
-class DecisionEvent(schemas.Proposal):
+class DecisionProposed(schemas.Proposal):
     type: Literal["decision"]
 
 
@@ -127,7 +127,7 @@ def preflight(proposal: schemas.Proposal):
 
 
 @app.post("/events", status_code=201)
-def post_event(event: Annotated[FailureEvent | DecisionEvent, Field(discriminator="type")], response: Response):
+def post_event(event: Annotated[FailureEvent | DecisionProposed, Field(discriminator="type")], response: Response):
     if event.type == "decision":
         decision, created = write_both(
             lambda session, tx: decisions.propose(session, tx, event, datetime.now(timezone.utc))
@@ -264,6 +264,42 @@ def list_decisions():
         paused = decisions.paused_outcomes(session)
     with graph.session() as session:
         return session.execute_read(decisions.read, paused)
+
+
+@app.get("/decisions/{decision_id}")
+def get_decision(decision_id: str):
+    with Session(engine) as session:
+        with graph.session() as graph_session:
+            decision = graph_session.execute_read(decisions.detail, decisions.paused_outcomes(session), decision_id)
+        if decision is None:
+            raise HTTPException(404, "Unknown decision")
+        events = session.scalars(
+            select(DecisionEvent).where(DecisionEvent.decision_id == decision_id).order_by(DecisionEvent.id)
+        )
+        log = [{"at": e.at, "kind": e.kind, "actor": e.actor, "detail": e.detail} for e in events]
+        return {**decision, "history": log}
+
+
+@app.get("/evidence/{blob_ref}")
+def get_evidence(blob_ref: str):
+    """The raw payload an agent attached to a piece of evidence."""
+    with Session(engine) as session:
+        blob = session.get(EvidenceBlob, blob_ref)
+        if blob is None:
+            raise HTTPException(404, "Unknown evidence")
+        return JSONResponse(blob.payload)
+
+
+@app.get("/subjects")
+def get_subject(id: str):
+    """One subject by id, such as ?id=customer:Acme. A query parameter because ids can contain slashes."""
+    with Session(engine) as session:
+        paused = decisions.paused_outcomes(session)
+    with graph.session() as session:
+        found = session.execute_read(decisions.subject, paused, id, datetime.now(timezone.utc))
+    if found is None:
+        raise HTTPException(404, "Unknown subject")
+    return found
 
 
 @app.post("/decisions/{decision_id}/{action}")

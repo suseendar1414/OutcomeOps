@@ -33,6 +33,17 @@ def _approver(rule, person, lead, owner):
     return {"team_lead": lead, "outcome_owner": owner}.get(rule, person)
 
 
+def _running_total(history, type_id, window_days, now):
+    """(total, the decisions in it) for one decision type on one subject."""
+    since = now - timedelta(days=window_days)
+    counted = [
+        h for h in history
+        if h["type_id"] == type_id and h["decision"]["status"] in TOOK_EFFECT
+        and h["decision"]["value"] is not None and h["decision"]["proposed_at"].to_native() > since
+    ]
+    return round(sum(h["decision"]["value"] for h in counted), 6), counted
+
+
 def _number(value):
     return f"{value:.10g}"
 
@@ -82,13 +93,7 @@ def evaluate(tx, p, paused, now):
         if p.value is not None and p.value > rules.get("max_value", p.value):
             escalate.append(f"{_number(p.value)} {unit} is over the limit of {_number(rules['max_value'])} per decision")
         if cumulative and p.value is not None and p.subject:
-            since = now - timedelta(days=cumulative["window_days"])
-            counted = [
-                h for h in history
-                if h["type_id"] == kind["id"] and h["decision"]["status"] in TOOK_EFFECT
-                and h["decision"]["value"] is not None and h["decision"]["proposed_at"].to_native() > since
-            ]
-            before = round(sum(h["decision"]["value"] for h in counted), 6)
+            before, counted = _running_total(history, kind["id"], cumulative["window_days"], now)
             total = round(before + p.value, 6)
             exposure = {
                 "before": before, "after": total, "limit": cumulative["max_total"],
@@ -239,10 +244,10 @@ def decide(session, tx, decision_id, verdict, person_id, reason, now):
     return read(tx, paused, decision_id)[0]
 
 
-def read(tx, paused, decision_id=None):
-    """Decisions as the API shows them: one, or pending ones and the newest others."""
+def read(tx, paused, decision_id=None, subject_id=None):
+    """Decisions as the API shows them: one, those on a subject, or all. Pending first in line for the 200 limit."""
     result = []
-    for row in tx.run(DECISIONS, id=decision_id):
+    for row in tx.run(DECISIONS, id=decision_id, subject=subject_id):
         x, agent, outcome = dict(row["decision"]), row["agent"], row["outcome"]
         pending = x["status"] == "pending"
         result.append({
@@ -262,6 +267,48 @@ def read(tx, paused, decision_id=None):
             "paused_by_incident": paused.get(outcome["id"]) if pending else None,
         })
     return result
+
+
+def detail(tx, paused, decision_id):
+    """One decision with its evidence and the rules that judged it. None if it doesn't exist."""
+    found = read(tx, paused, decision_id)
+    if not found:
+        return None
+    extra = tx.run(
+        "MATCH (x:Decision {id: $id}) RETURN "
+        "COLLECT { MATCH (x)-[:CITES_EVIDENCE]->(e) RETURN e {.kind, .summary, .blob_ref} AS item ORDER BY e.kind } AS evidence, "
+        "COLLECT { MATCH (x)-[:INVOKES]->(d) RETURN d {.id, .name} AS item ORDER BY d.name } AS invokes, "
+        "head([(x)-[:EVALUATED_BY]->(v) | v.rules]) AS rules", id=decision_id,
+    ).single()
+    return {
+        **found[0],
+        "evidence_items": [{k: e.get(k) for k in ("kind", "summary", "blob_ref")} for e in extra["evidence"]],
+        "invokes": extra["invokes"],
+        "rules": extra["rules"] and json.loads(extra["rules"]),
+    }
+
+
+def subject(tx, paused, subject_id, now):
+    """A subject, every decision on it and where it stands against today's limits. None if unknown."""
+    row = tx.run("MATCH (s:Subject {id: $id}) RETURN s {.id, .kind, .external_id} AS subject", id=subject_id).single()
+    if row is None:
+        return None
+    history = tx.run(HISTORY, subject=subject_id).data()
+    totals = []
+    for kind in tx.run(
+        "MATCH (d:DecisionType)<-[:GOVERNS]-(p:Policy)-[:CURRENT]->(v) WHERE d.id IN $types AND v.gated "
+        "RETURN d.id AS id, d.name AS name, d.value_field AS unit, v.name AS policy, v.rules AS rules ORDER BY name",
+        types=list({h["type_id"] for h in history}),
+    ):
+        cumulative = json.loads(kind["rules"]).get("cumulative")
+        if cumulative:
+            total, counted = _running_total(history, kind["id"], cumulative["window_days"], now)
+            totals.append({
+                "type": {"id": kind["id"], "name": kind["name"]}, "unit": kind["unit"], "policy": kind["policy"],
+                "total": total, "limit": cumulative["max_total"], "window_days": cumulative["window_days"],
+                "decisions": [h["decision"]["id"] for h in counted],
+            })
+    return {**row["subject"], "totals": totals, "decisions": read(tx, paused, subject_id=subject_id)}
 
 
 def pending_on(tx, outcome_ids):

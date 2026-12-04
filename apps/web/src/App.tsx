@@ -1,6 +1,6 @@
 import { lazy, Suspense, useState, useSyncExternalStore } from 'react'
 import { useGaps, useGraph, useIncidents } from './api'
-import { Decisions } from './pages/Decisions'
+import { DecisionPage, Decisions, SubjectPage } from './pages/Decisions'
 import { Gaps } from './pages/Gaps'
 import { IncidentPage } from './pages/Incident'
 import { Outcomes } from './pages/Outcomes'
@@ -33,7 +33,8 @@ const useHash = () =>
 
 export function App() {
   const [page, param, item] = useHash().split('/')
-  const view = NAV.some(([key]) => key === page) ? page : 'overview'
+  const isSubject = page === 'subjects' && !!param // reached from a decision, so it sits under Decisions
+  const view = isSubject ? 'decisions' : NAV.some(([key]) => key === page) ? page : 'overview'
   const incidents = useIncidents()
   const graph = useGraph()
   const gaps = useGaps()
@@ -107,7 +108,13 @@ export function App() {
           ) : view === 'gaps' ? (
             <Gaps actAs={actAs} />
           ) : view === 'decisions' ? (
-            <Decisions actAs={actAs} />
+            isSubject ? (
+              <SubjectPage id={decodeURIComponent(param)} />
+            ) : param ? (
+              <DecisionPage key={param} id={param} actAs={actAs} />
+            ) : (
+              <Decisions actAs={actAs} />
+            )
           ) : view === 'outcomes' ? (
             <Outcomes id={param} />
           ) : view === 'registry' ? (
