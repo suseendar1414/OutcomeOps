@@ -73,9 +73,9 @@ const Heading = ({ data }: NodeProps<Node<{ name: string }>>) => (
 const nodeTypes = { box: Box, heading: Heading }
 
 /** A link that skips columns runs between the rows, so it doesn't look like it starts at a box on the way. */
-function Bypass({ sourceX: x1, sourceY: y1, targetX: x2, targetY: y2, style }: EdgeProps) {
+function Bypass({ sourceX: x1, sourceY: y1, targetX: x2, targetY: y2, style, data }: EdgeProps<Edge<{ lane: number }>>) {
   const bend = COLUMN_GAP - WIDTH
-  const y = y1 + ROW_GAP / 2
+  const y = data!.lane
   const path =
     `M${x1} ${y1} C${x1 + bend / 2} ${y1} ${x1 + bend / 2} ${y} ${x1 + bend} ${y} ` +
     `L${x2 - bend} ${y} C${x2 - bend / 2} ${y} ${x2 - bend / 2} ${y2} ${x2} ${y2}`
@@ -114,6 +114,16 @@ function layout(graph: Graph, g: Index, gaps: Map<string, Gap[]>, hot: Set<strin
       nodes.push({ id: n.id, type: 'box', position: { x, y }, data, style: { pointerEvents: 'all' }, ...FIXED })
     })
   })
+  // The nearest height to a box's middle where a line crosses the two middle columns without
+  // touching a box. Below the lowest box is always clear.
+  const middle = graph.nodes.filter((n) => n.type === 'Outcome' || n.type === 'Dependency').map((n) => row.get(n.id)!)
+  const lanes = Array.from({ length: 2 * tallest + 1 }, (_, i) => (i * ROW_GAP) / 2 - (ROW_GAP - HEIGHT) / 2).filter(
+    (y) => middle.every((top) => y < top - 4 || y > top + HEIGHT + 4),
+  )
+  const laneFor = (id: string) => {
+    const centre = row.get(id)! + HEIGHT / 2
+    return lanes.reduce((best, y) => (Math.abs(y - centre) < Math.abs(best - centre) ? y : best))
+  }
   const edges: Edge[] = g.links.map(({ from, to }) => {
     const strong = hot.has(from) && hot.has(to)
     const picked = from === selected || to === selected
@@ -121,6 +131,7 @@ function layout(graph: Graph, g: Index, gaps: Map<string, Gap[]>, hot: Set<strin
     const skips = g.byId.get(from)!.type === 'Agent' && g.byId.get(to)!.type === 'FailureMode'
     return {
       id: `${from} ${to}`, source: from, target: to, type: skips ? 'bypass' : 'default',
+      data: skips ? { lane: laneFor(from) } : undefined,
       style: { stroke, strokeWidth: strong || picked ? 2.5 : 1.5 },
     }
   })
