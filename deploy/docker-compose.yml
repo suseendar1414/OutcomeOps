@@ -1,0 +1,35 @@
+name: outcomeops
+
+# Ports bind to localhost only: v1 has no auth and uses demo passwords.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: outcomeops
+      POSTGRES_PASSWORD: outcomeops
+      POSTGRES_DB: outcomeops
+    volumes: [postgres:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "outcomeops"]
+      interval: 5s
+      retries: 10
+
+  api:
+    build: ../apps/api
+    environment:
+      GRAPH_PATH: /data/outcomeops.rl # Relate, embedded: one file, no server
+      DATABASE_URL: postgresql+psycopg://outcomeops:outcomeops@postgres:5432/outcomeops
+      DEMO_CLOCK: "60" # 1 real second = 1 minute
+    volumes: [graph:/data]
+    ports: ["127.0.0.1:8000:8000"]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  web:
+    build: ../apps/web
+    ports: ["127.0.0.1:8080:80"]
+    depends_on: [api]
+
+volumes:
+  graph:
+  postgres:

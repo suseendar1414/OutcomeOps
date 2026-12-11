@@ -1,0 +1,168 @@
+# An example org, for trying OutcomeOps out. Import your own the same way.
+#
+# Ids are yours to choose, must be unique across the whole file, and are how entries refer
+# to each other. Importing again updates entries with the same id and never deletes any.
+# Five gaps are deliberate; each is marked GAP.
+
+people:
+  - { id: person-alex, name: Alex Morgan, title: AI Platform Lead }
+  - { id: person-maya, name: Maya Chen, title: VP Sales }
+  - { id: person-nina, name: Nina Patel, title: Deal Desk Lead }
+  - { id: person-arjun, name: Arjun Rao, title: Privacy Officer }
+  - { id: person-lena, name: Lena Fischer, title: Checkout Product Owner }
+  - { id: person-ravi, name: Ravi Shah, title: Engineering Manager }
+  - { id: person-tom, name: Tom Weber, title: Data Platform Lead }
+  - { id: person-priya, name: Priya Nair, title: IT Duty Manager }
+  - { id: person-daniel, name: Daniel Kim, title: Head of IT }
+  - { id: person-sam, name: Sam Okafor, title: Head of People Ops }
+  - { id: person-omar, name: Omar Farouk, title: Head of Customer Success }
+
+teams:
+  - { id: team-revops, name: RevOps, lead: person-maya }
+  - { id: team-privacy, name: Privacy, lead: person-arjun }
+  - { id: team-platform, name: Platform Eng, lead: person-ravi }
+  - { id: team-data, name: Data, lead: person-tom }
+  - { id: team-it, name: IT Operations, lead: person-daniel }
+  - { id: team-people, name: People Ops, lead: person-sam }
+  - { id: team-success, name: Customer Success, lead: person-omar }
+
+dependencies:
+  - { id: dep-crm, name: CRM, kind: vendor, team: team-revops }
+  - { id: dep-contract, name: Contract API, kind: API, team: team-revops }
+  - { id: dep-dw, name: Data Warehouse, kind: database, team: team-data }
+  - { id: dep-idp, name: Identity Provider, kind: vendor, team: team-it }
+  - { id: dep-deploy, name: Deploy Pipeline, kind: pipeline, team: team-platform }
+  - { id: dep-payapi, name: Payment API, kind: API, team: team-platform }
+
+# Optional on an outcome: `route`, a fallback for failures that have no route of their own.
+outcomes:
+  - id: outcome-deal
+    name: Enterprise deal closes on time
+    owner: person-maya
+    criticality: P2
+    sla_min: 240
+    dependencies: [dep-crm, dep-contract, dep-dw]
+  - id: outcome-gdpr
+    name: Customer data deleted within 30 days
+    owner: person-arjun
+    criticality: P1
+    sla_min: 120
+    dependencies: [dep-dw, dep-idp]
+  - id: outcome-checkout
+    name: Checkout stays available
+    owner: person-lena
+    criticality: P1
+    sla_min: 30
+    dependencies: [dep-deploy, dep-payapi]
+  - id: outcome-access
+    name: New hires get access on day 1
+    owner: person-sam
+    criticality: P2
+    sla_min: 60
+    dependencies: [dep-idp]
+
+agents:
+  - { id: agent-pricing, name: Pricing Agent, team: team-revops }
+  - { id: agent-renewals, name: Renewals Agent, team: team-success }
+  - { id: agent-privacy, name: Privacy Agent, team: team-privacy }
+  - { id: agent-sre, name: SRE Agent, team: team-platform }
+  - { id: agent-access, name: Access Agent } # GAP: no owning team
+
+# What agents may propose, and which outcomes it affects.
+decision_types:
+  - id: discount
+    name: Discount approval
+    value_field: percent
+    evidence_kinds: [win_loss_history, competitor_quote]
+    agents: [agent-pricing, agent-renewals] # two teams, one limit per customer
+    outcomes: [outcome-deal]
+  - id: deletion
+    name: Data deletion
+    evidence_kinds: [verified_identity, request_record]
+    agents: [agent-privacy]
+    outcomes: [outcome-gdpr]
+  - id: rollback
+    name: Rollback
+    evidence_kinds: [error_rate_graph, deploy_diff]
+    agents: [agent-sre]
+    outcomes: [outcome-checkout]
+  - id: grant
+    name: Role grant
+    evidence_kinds: [manager_request, role_catalogue_match]
+    agents: [agent-access]
+    outcomes: [outcome-access]
+
+# approver: outcome_owner, team_lead (of the agent's team) or person:<id>.
+# Changed rules need a higher version; leave version out to have it counted for you.
+policies:
+  - id: policy-discount
+    name: Discount Policy
+    version: 1
+    governs: discount
+    gated: true
+    rules:
+      max_value: 20
+      cumulative: { window_days: 30, scope: subject, max_total: 30 }
+      min_confidence: 0.7
+      required_evidence: [win_loss_history, competitor_quote]
+    approver: person:person-nina
+  - id: policy-retention
+    name: Retention Policy
+    version: 1
+    governs: deletion
+    gated: true
+    rules:
+      min_confidence: 0.7
+      required_evidence: [verified_identity, request_record]
+    approver: outcome_owner
+  - id: policy-change
+    name: Change Policy
+    version: 1
+    governs: rollback
+    rules:
+      min_confidence: 0.7
+      required_evidence: [error_rate_graph, deploy_diff]
+    approver: team_lead
+  - id: policy-least-privilege
+    name: Least-Privilege Policy
+    version: 1
+    governs: grant
+    gated: true
+    rules:
+      min_confidence: 0.7
+      required_evidence: [manager_request, role_catalogue_match]
+    # GAP: no approver
+
+failure_modes:
+  - id: fm-idp
+    name: Identity Provider outage
+    source: dep-idp
+    route:
+      - { to: team-it, after_min: 0 }
+      - { to: person-priya, after_min: 15 }
+      - { to: person-daniel, after_min: 30 }
+    playbook: { name: Fail over to secondary IdP region, duration_min: 20, approver: person-daniel }
+  - id: fm-dw
+    name: Data Warehouse stale (over 6h)
+    source: dep-dw
+    route:
+      - { to: team-data, after_min: 0 }
+      - { to: person-tom, after_min: 20 }
+    playbook: { name: "Re-run ingestion, freeze downstream jobs", duration_min: 45, approver: person-tom }
+  - id: fm-pay
+    name: Payment API 5xx spike
+    source: dep-payapi
+    route:
+      - { to: team-platform, after_min: 0 }
+      - { to: person-ravi, after_min: 10 }
+      - { to: person-lena, after_min: 20 }
+    playbook: { name: Roll back last deploy, duration_min: 12, approver: person-ravi }
+  - id: fm-contract # GAP x2: no route, no playbook
+    name: Contract API timeout
+    source: dep-contract
+  - id: fm-pricing
+    name: Pricing Agent exceeds discount policy
+    source: agent-pricing
+    route:
+      - { to: team-revops, after_min: 0 } # GAP: ends at a team, not a person
+    playbook: { name: "Freeze agent, route deals to Deal Desk", duration_min: 15, approver: person-nina }
