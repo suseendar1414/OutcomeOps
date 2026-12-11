@@ -13,6 +13,8 @@ Nothing about your business is built in. Teams, agents, outcomes, decision types
 
 ## Use case
 
+Everyone is building tools for multi-agent orchestration: getting two bots to talk to each other. We solved the actual enterprise problem: Multi-Team Agents. When Sales, Support, Ops, and Engineering all deploy their own agents across the same company, you don't have a coding problem. You have an organizational accountability crisis.
+
 Agents from different teams act on the same customers, outcomes and dependencies. The graph answers the questions that cross team lines: who owns an outcome, who must approve a decision, which decisions share a limit, and what a failed dependency touches. The relationships that matter are ownership (`OWNS_OUTCOME`, `OWNS_AGENT`), dependency (`DEPENDS_ON`, `AFFECTS`), governance (`GOVERNS`, `APPROVER`) and response (`TRIGGERS`, `ROUTES_TO`).
 
 ![An incident, with the six answers, recovery, escalation and timeline](docs/images/incident.png)
