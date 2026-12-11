@@ -1,6 +1,6 @@
 # OutcomeOps
 
-**Know who is accountable when AI agents from different teams affect the same business.**
+**Accountability for multi-team agents: know who owns, approves and answers for every agent that acts on your business.**
 
 When Sales, Support, Ops and Engineering each deploy their own agents, things fall between teams: two agents discount the same customer, a dependency fails and nobody owns the outcome it broke, a risky decision has no approver. OutcomeOps keeps one graph of who owns what, and uses it to:
 
