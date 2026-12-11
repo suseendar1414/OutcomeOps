@@ -1,6 +1,6 @@
 # Demo script
 
-About six minutes. One real second is one minute on the demo clock, so once you simulate a failure, the timings below matter.
+About five minutes. One real second is one minute on the demo clock, so once you simulate a failure, the timings below matter. The demo uses four screens: **Decisions**, **Incident**, **Gaps** and **Graph**.
 
 ## Before you start
 
@@ -13,19 +13,15 @@ docker compose -f deploy/docker-compose.yml up -d --build
 
 Open <http://localhost:8080>, click **Load the example org**, and set **View as** to Alex Morgan, AI Platform Lead.
 
-## 1. The problem (30 s)
+## 1. Two agents, one customer (60 s)
 
-**Overview.** "Five AI agents: four run by four different teams, and one with no team at all. This org scores 87% on accountability, and these five gaps are where things would fall through."
-
-## 2. Two agents, one customer (60 s)
-
-**Decisions → D-7.** "The Pricing Agent gave Acme Corp 18%. Then the Renewals Agent, from a different team, offered Acme another 15%. Each is fine alone. Together they reach 33%, over the limit of 30."
+**Decisions → D-7.** Lead with this. "The Pricing Agent gave Acme Corp 18%. Then the Renewals Agent, from a different team, offered Acme another 15%. Each is fine alone. Together they reach 33%, over the limit of 30."
 
 - Point at the bar: 18 before, 15 from this decision.
 - "It stopped, and it found the right person: Nina Patel."
-- Leave it pending. You need it in the next step.
+- Leave it pending. You need it in the next steps.
 
-## 3. Something fails (2 min)
+## 2. Something fails (2 min)
 
 **Simulate failure → Data Warehouse stale.** The clock is running.
 
@@ -41,15 +37,11 @@ The SLA runs out at 120 s and recovery takes 45 s, so **approve before 75 s** or
 
 Fill the 45 seconds with **Graph**: the failure is red from the dependency through to both outcomes. Then go back to **Incident**.
 
-## 4. A person decides (30 s)
+## 3. A person decides (30 s)
 
 Set **View as** to Nina Patel. **Decisions → D-7.** It is no longer on hold. Add a note, click **Approve**, and show it in the history.
 
-## 5. What did that policy let through? (45 s)
-
-On D-7, click **Discount Policy v1**. "Say we decide this policy was too loose. Here is every decision it judged, every customer, and who to tell."
-
-## 6. The failure nobody planned for (75 s)
+## 4. The failure nobody planned for (90 s)
 
 **Simulate failure → Contract API timeout.** Four of the six answers are red. "No route, no approver, no playbook. This is what happens today in most companies."
 
@@ -60,7 +52,11 @@ On D-7, click **Discount Policy v1**. "Say we decide this policy was too loose. 
 
 Coverage goes from 87% to 92%. The open incident keeps its original answers, because it records what was true when it happened.
 
-## 7. Close (15 s)
+## 5. Close (15 s)
+
+"This is a decision check across teams, with a record of who decided and why. It is not a general governance dashboard. The cap is the part that needs the graph: no single team's tool can see the other team's agent."
+
+## If you have time
 
 **Registry → Import from a YAML file.** "None of this was about sales. Your teams, agents and policies go in one file."
 

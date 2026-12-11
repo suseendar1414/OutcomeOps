@@ -103,6 +103,10 @@ class PolicyBody(ApproverBody):
     rules: Rules = Rules()
 
 
+class GatedBody(Strict):
+    gated: bool
+
+
 class FailureModeBody(Strict):
     name: Name
     source: str  # the dependency or agent that fails

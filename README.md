@@ -130,11 +130,13 @@ policies:
 
 Changing a rule creates a new version. Past decisions keep the version that judged them.
 
+**Shadow mode.** Set a policy to *Logged only* and its decisions are recorded but not checked. Open the policy in Registry and its **Shadow run** shows what the current rules would have blocked or held from those decisions, judged in the order they came in. Nothing is stopped. Then **Turn on blocking** saves a new version with checks on. Paused outcomes are not replayed, because past incidents don't count.
+
 ## How it works
 
 | Part | Holds or does |
 | --- | --- |
-| **Neo4j** | Who owns what, plus decisions, subjects and evidence references |
+| **Relate** | Who owns what, plus decisions, subjects and evidence references. Embedded in the API, stored as one `.rl` file in the `graph` volume |
 | **Postgres** | What happened: incidents, timers and raw evidence, plus append-only logs of incidents, decisions and ownership changes |
 | **API** (`apps/api`) | Python and FastAPI. All logic, and the worker that runs escalation timers |
 | **Web** (`apps/web`) | React, TypeScript, Tailwind and React Flow |

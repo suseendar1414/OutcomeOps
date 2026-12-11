@@ -71,7 +71,7 @@ class Approval(Base):
 
 
 class DecisionEvent(Base):
-    """Audit log of decisions, which live in Neo4j. A database trigger rejects updates and deletes."""
+    """Audit log of decisions, which live in the graph. A database trigger rejects updates and deletes."""
 
     __tablename__ = "decision_events"
 

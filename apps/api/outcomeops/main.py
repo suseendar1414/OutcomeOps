@@ -53,7 +53,7 @@ def _ping_postgres():
 @app.get("/health")
 def health(response: Response):
     status = {}
-    for name, ping in {"neo4j": graph.verify_connectivity, "postgres": _ping_postgres}.items():
+    for name, ping in {"graph": graph.verify_connectivity, "postgres": _ping_postgres}.items():
         try:
             ping()
             status[name] = "ok"
@@ -308,6 +308,13 @@ def get_evidence(blob_ref: str):
         return JSONResponse(blob.payload)
 
 
+@app.get("/policies/{policy_id}/shadow")
+def get_shadow(policy_id: str):
+    """What the decisions this policy logged would have been stopped or held, had blocking been on."""
+    with Session(engine) as pg, graph.session() as session:
+        return session.execute_read(decisions.shadow, pg, policy_id)
+
+
 @app.get("/subjects")
 def get_subject(id: str):
     """One subject by id, such as ?id=customer:Acme. A query parameter because ids can contain slashes."""
@@ -410,6 +417,13 @@ def put_playbook(node_id: str, body: schemas.PlaybookBody, act_as: ActAsOrSetup 
 def put_policy_approver(node_id: str, body: schemas.ApproverBody, act_as: ActAsOrSetup = ""):
     """Change only the approver rule, as a new policy version."""
     _change_graph(act_as, lambda tx: [(node_id, "approver", *registry.set_policy_approver(tx, node_id, body.approver))])
+    return {"id": node_id}
+
+
+@app.put("/policies/{node_id}/gated")
+def put_policy_gated(node_id: str, body: schemas.GatedBody, act_as: ActAsOrSetup = ""):
+    """Turn blocking on or off. Switching it on after a shadow run is the usual change."""
+    _change_graph(act_as, lambda tx: [(node_id, "gated", *registry.set_policy_gated(tx, node_id, body.gated))])
     return {"id": node_id}
 
 

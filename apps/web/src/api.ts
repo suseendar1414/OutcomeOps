@@ -203,6 +203,21 @@ export const useSubject = (id: string) =>
     refetchInterval: 5000,
   })
 
+export type Shadow = {
+  checked: number
+  block: number
+  escalate: number
+  allow: number
+  unchecked: number
+  items: { id: string; at: string; summary: string; agent: string; type: string; verdict: string; reasons: string[] }[]
+}
+
+export const useShadow = (policyId: string) =>
+  useQuery({
+    queryKey: ['shadow', policyId],
+    queryFn: () => request<Shadow>(`/policies/${encodeURIComponent(policyId)}/shadow`),
+  })
+
 export const useBlastRadius = (id: string) =>
   useQuery({
     queryKey: ['decisions', 'blast', id],

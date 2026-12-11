@@ -320,6 +320,16 @@ with graph, graph.session() as session, session.begin_transaction() as tx:
         assert [g["node"]["name"].split(":")[0] for g in decisions.risky_approvals(tx, now)] == [low["id"], logged["id"]]
         assert decisions.risky_approvals(tx, now + timedelta(days=31)) == []
 
+        # Shadow mode: the logged rollback would have been blocked. Turning blocking on makes that happen for real.
+        report = decisions.shadow(tx, pg, "policy-change")
+        assert (report["checked"], report["block"], report["escalate"], report["allow"]) == (1, 1, 0, 0), report
+        assert [(i["id"], i["reasons"]) for i in report["items"]] == [
+            (logged["id"], ["Missing evidence: error_rate_graph, deploy_diff", "Confidence 0.2 is below the minimum of 0.7"]),
+        ], report
+        registry.set_policy_gated(tx, "policy-change", True)
+        assert propose("rollback", evidence=[], confidence=0.2)["status"] == "blocked"
+        assert decisions.shadow(tx, pg, "policy-change")["checked"] == 1  # only logged decisions are replayed
+
         # A subject's page shows its running total against today's policy.
         acme = decisions.subject(tx, {}, "customer:acme", now)
         [total] = acme["totals"]

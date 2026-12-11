@@ -1,5 +1,6 @@
 """Decisions proposed by agents: judged by their policy, recorded in the graph, logged in Postgres."""
 import json
+from collections import Counter
 from datetime import timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -8,6 +9,7 @@ from sqlalchemy import select, text
 
 from .incidents import Conflict, NotApprover
 from .models import DecisionEvent, EvidenceBlob, Incident
+from .schemas import Proposal
 
 CYPHER = Path(__file__).parent / "cypher"
 CONTEXT = (CYPHER / "proposal_context.cypher").read_text()
@@ -39,7 +41,7 @@ def _running_total(history, type_id, window_days, now):
     counted = [
         h for h in history
         if h["type_id"] == type_id and h["decision"]["status"] in TOOK_EFFECT
-        and h["decision"]["value"] is not None and h["decision"]["proposed_at"].to_native() > since
+        and h["decision"]["value"] is not None and h["decision"]["proposed_at"] > since
     ]
     return round(sum(h["decision"]["value"] for h in counted), 6), counted
 
@@ -48,8 +50,11 @@ def _number(value):
     return f"{value:.10g}"
 
 
-def evaluate(tx, p, paused, now):
-    """Judge a proposal. Returns (answer for the agent, details for recording it)."""
+def evaluate(tx, p, paused, now, before=None, enforce=False):
+    """Judge a proposal. Returns (answer for the agent, details for recording it).
+
+    before: only count subject decisions proposed earlier (used when replaying). enforce: check even if the policy only logs.
+    """
     row = tx.run(CONTEXT, type=p.decision_type_id, agent=p.agent_id).single()
     if row is None:
         raise InvalidDecision("Unknown decision type")
@@ -73,7 +78,7 @@ def evaluate(tx, p, paused, now):
         raise InvalidDecision(f"Unknown dependencies: {', '.join(sorted(set(p.invokes) - set(known)))}")
 
     rules = json.loads(policy["rules"]) if policy else {}
-    gated = policy is None or policy["gated"]
+    gated = enforce or policy is None or policy["gated"]
     unit = kind["value_field"]
     missing = [e for e in rules.get("required_evidence", []) if e not in given]
     low = p.confidence < rules.get("min_confidence", 0)
@@ -85,6 +90,8 @@ def evaluate(tx, p, paused, now):
     if gated:  # decisions under other policies are only logged, so skip the traversal
         if p.subject:
             history = tx.run(HISTORY, subject=p.subject.id).data()
+            if before is not None:
+                history = [h for h in history if h["decision"]["proposed_at"] < before]
         if missing:
             block.append(f"Missing evidence: {', '.join(missing)}")
         if p.value is None and ("max_value" in rules or cumulative):
@@ -134,7 +141,7 @@ def evaluate(tx, p, paused, now):
             "exposure": exposure,
             "prior_decisions": [
                 {
-                    **h["decision"], "proposed_at": h["decision"]["proposed_at"].to_native(),
+                    **h["decision"], "proposed_at": h["decision"]["proposed_at"],
                     "type": h["type_name"], "agent": h["agent_name"],
                 }
                 for h in history[:10]
@@ -154,6 +161,38 @@ def evaluate(tx, p, paused, now):
 
 def preflight(tx, proposal, paused, now):
     return evaluate(tx, proposal, paused, now)[0]
+
+
+def shadow(tx, pg, policy_id):
+    """Run what a logged-only policy recorded through its current rules, as if blocking were on. Writes nothing.
+
+    Each decision is judged with only the decisions before it counted, as it would have been then. Paused
+    outcomes are ignored, because past incidents are not replayed. Returns the ones it would have stopped or held.
+    """
+    logged = pg.scalars(
+        select(DecisionEvent).where(
+            DecisionEvent.kind == "logged", DecisionEvent.detail["policy"]["id"].astext == policy_id
+        ).order_by(DecisionEvent.id)
+    ).all()
+    items = []
+    for event in logged:
+        proposal = Proposal.model_validate(event.detail["proposal"])
+        try:
+            answer = evaluate(tx, proposal, {}, event.at, before=event.at, enforce=True)[0]
+            verdict, reasons = answer["verdict"], answer["reasons"]
+        except InvalidDecision as exc:  # the type, agent or outcome has changed since it was logged
+            verdict, reasons = "unchecked", [str(exc)]
+        items.append({
+            "id": event.decision_id, "at": event.at, "summary": proposal.summary, "agent": proposal.agent_id,
+            "type": proposal.decision_type_id, "verdict": verdict, "reasons": reasons,
+        })
+    counts = Counter(i["verdict"] for i in items)
+    return {
+        "policy_id": policy_id,
+        "checked": len(items),
+        **{v: counts[v] for v in ("block", "escalate", "allow", "unchecked")},
+        "items": [i for i in items if i["verdict"] != "allow"],
+    }
 
 
 def propose(session, tx, p, now):
@@ -259,8 +298,8 @@ def read(tx, paused, ids=None, subject_id=None, status=None):
                 "id", "summary", "value", "confidence", "low_confidence", "evidence", "missing_evidence",
                 "status", "reasons", "decided_by", "reason",
             )},
-            "proposed_at": x["proposed_at"].to_native(),
-            "decided_at": x["decided_at"].to_native() if x.get("decided_at") else None,
+            "proposed_at": x["proposed_at"],
+            "decided_at": x["decided_at"] if x.get("decided_at") else None,
             "type": row["type"],
             "agent_id": agent["id"],
             "agent_name": agent["name"],

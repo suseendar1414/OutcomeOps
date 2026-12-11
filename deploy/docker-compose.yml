@@ -2,21 +2,6 @@ name: outcomeops
 
 # Ports bind to localhost only: v1 has no auth and uses demo passwords.
 services:
-  neo4j:
-    image: neo4j:5-community
-    environment:
-      NEO4J_AUTH: neo4j/outcomeops
-      NEO4J_server_memory_heap_max__size: 512m
-      NEO4J_server_memory_pagecache_size: 128m
-    ports: ["127.0.0.1:7474:7474", "127.0.0.1:7687:7687"]
-    volumes: [neo4j:/data]
-    healthcheck:
-      # Not cypher-shell: it starts a JVM on every check, which keeps the CPU busy.
-      test: ["CMD", "wget", "-q", "--spider", "http://localhost:7474"]
-      interval: 5s
-      timeout: 10s
-      retries: 30
-
   postgres:
     image: postgres:16-alpine
     environment:
@@ -32,14 +17,12 @@ services:
   api:
     build: ../apps/api
     environment:
-      NEO4J_URI: bolt://neo4j:7687
-      NEO4J_USER: neo4j
-      NEO4J_PASSWORD: outcomeops
+      GRAPH_PATH: /data/outcomeops.rl # Relate, embedded: one file, no server
       DATABASE_URL: postgresql+psycopg://outcomeops:outcomeops@postgres:5432/outcomeops
       DEMO_CLOCK: "60" # 1 real second = 1 minute
+    volumes: [graph:/data]
     ports: ["127.0.0.1:8000:8000"]
     depends_on:
-      neo4j: { condition: service_healthy }
       postgres: { condition: service_healthy }
 
   web:
@@ -48,5 +31,5 @@ services:
     depends_on: [api]
 
 volumes:
-  neo4j:
+  graph:
   postgres:

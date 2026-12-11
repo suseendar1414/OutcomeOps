@@ -154,6 +154,15 @@ def set_policy_approver(tx, policy_id, approver):
     return save_policy(tx, policy_id, {**row.data(), **_current_version(tx, policy_id), "approver": approver})
 
 
+def set_policy_gated(tx, policy_id, gated):
+    """Turn blocking on or off, as a new policy version. Past decisions keep the version that judged them."""
+    _lock(tx, "Policy", policy_id)
+    row = tx.run(
+        "MATCH (p:Policy {id: $id})-[:GOVERNS]->(d) RETURN p.name AS name, d.id AS governs", id=policy_id
+    ).single()
+    return save_policy(tx, policy_id, {**row.data(), **_current_version(tx, policy_id), "gated": gated})
+
+
 def problems(tx):
     """Contradictions between policies and the decision types they govern."""
     found = []

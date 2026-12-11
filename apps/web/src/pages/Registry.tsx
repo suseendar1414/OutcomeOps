@@ -1,4 +1,4 @@
-import { useGraph, type Graph, type GraphNode } from '../api'
+import { useGraph, useShadow, type Graph, type GraphNode } from '../api'
 import { ApproverSelect, Options, PlaybookForm, RouteForm, inputClass, onSubmit, useSave } from '../forms'
 import { describeRules, index, type Index } from '../graph'
 import { ImportOrg } from '../ImportOrg'
@@ -258,6 +258,12 @@ function Editor({ kindId, node, graph, g, actAs }: EditorProps) {
           />
         </section>
       )}
+      {node && kindId === 'policies' && version && !version.gated && (
+        <ShadowRun
+          policyId={node.id}
+          onTurnOn={() => save.mutate({ method: 'PUT', path: `${path}/gated`, body: { gated: true } })}
+        />
+      )}
       <ErrorNote error={save.error} />
     </fieldset>
   )
@@ -319,6 +325,39 @@ function FieldInput({ field: f, node, graph, g }: { field: Field; node?: GraphNo
         </select>
       ) : null}
     </label>
+  )
+}
+
+function ShadowRun({ policyId, onTurnOn }: { policyId: string; onTurnOn: () => void }) {
+  const { data } = useShadow(policyId)
+  if (!data) return null
+  const stopped = data.block + data.escalate
+  return (
+    <section>
+      <h2>Shadow run</h2>
+      <p className="mb-2 text-sm text-muted">
+        Decisions this policy logged, run through its current rules as if blocking were on. Nothing was stopped.
+      </p>
+      <p>
+        Checked {data.checked}: {data.block} would have been blocked, {data.escalate} would have waited for approval,{' '}
+        {data.allow} would have gone ahead.
+      </p>
+      {data.items.length > 0 && (
+        <ul className="mt-2 divide-y divide-line rounded-lg border border-line px-3">
+          {data.items.map((i) => (
+            <li key={i.id} className="py-2 text-sm">
+              <b>{i.id}</b> {i.summary} <span className="text-muted">({i.agent}) · {i.verdict}</span>
+              <div className="text-muted">{i.reasons.join('. ')}</div>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="mt-3">
+        <Button look="primary" onClick={onTurnOn}>
+          {stopped > 0 ? `Turn on blocking (stops ${stopped} of ${data.checked})` : 'Turn on blocking'}
+        </Button>
+      </div>
+    </section>
   )
 }
 

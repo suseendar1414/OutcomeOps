@@ -100,7 +100,7 @@ def bottlenecks(tx, now):
         "MATCH (p:Person {id: x.decided_by}) RETURN p {.id, .name, .title} AS person, x.proposed_at AS asked, x.decided_at AS decided",
         since=since,
     ):
-        approver(row["person"])["decided"].append(minutes(row["decided"].to_native() - row["asked"].to_native()))
+        approver(row["person"])["decided"].append(minutes(row["decided"] - row["asked"]))
     for d in decisions.read(tx, {}, status="pending"):
         if d["approver"]:
             approver(d["approver"])["waiting"].append(minutes(now - d["proposed_at"]))
