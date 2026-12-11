@@ -4,3 +4,6 @@ node_modules/
 dist/
 .env
 .DS_Store
+
+# Relate graph files (the store is in a Docker volume; never commit one)
+*.rl

@@ -30,9 +30,9 @@ Everything one version of a policy let through, and who to tell:
 
 </details>
 
-## Quick start
+## Setup and run
 
-You need Docker with Compose v2, and ports 8080, 8000, 7474 and 7687 free.
+You need Docker with Compose v2, and ports 8080 and 8000 free. Nothing else is installed on the host.
 
 ```sh
 git clone https://github.com/suseendar1414/OutcomeOps.git
@@ -42,7 +42,7 @@ docker compose -f deploy/docker-compose.yml up -d --build
 
 Open <http://localhost:8080> and click **Load the example org**. The first start takes a few minutes while images download. For a guided tour, follow the [demo script](docs/demo.md).
 
-To stop it, run `docker compose -f deploy/docker-compose.yml down`. Adding `-v` also deletes all data.
+To stop it, run `docker compose -f deploy/docker-compose.yml down`. Adding `-v` also deletes all data: the graph and the Postgres logs.
 
 > **v1 is for trying out, not for production.** It has no login: anyone who can reach it can act as anyone through "View as", and can read all evidence. For that reason every port listens on your own machine only. Don't expose it, and don't attach real customer data.
 
@@ -132,6 +132,18 @@ Changing a rule creates a new version. Past decisions keep the version that judg
 
 **Shadow mode.** Set a policy to *Logged only* and its decisions are recorded but not checked. Open the policy in Registry and its **Shadow run** shows what the current rules would have blocked or held from those decisions, judged in the order they came in. Nothing is stopped. Then **Turn on blocking** saves a new version with checks on. Paused outcomes are not replayed, because past incidents don't count.
 
+## How it uses Relate
+
+- **Mode: single file.** The whole graph is one `.rl` file, opened in-process by the API. Relate is embedded, so there is no database server to run.
+- **Why this mode:**
+  - The graph has to survive restarts, and the demo needs the same org every time. One file gives durable storage without a second service. The Neo4j container this replaced is gone.
+  - It is easy to mount and copy. The file sits in one Docker volume, so backing it up is one file.
+  - Relate allows one writer per file, and a connection can only be used on the thread that opened it. The API opens the file for each graph session and serializes sessions with a lock, so the file is only held while a request or the escalation worker is using it. Run one API process.
+  - Directory mode would also work. A single file was simpler to mount, and the file is what Relate's docs describe as the single-file store.
+  - In-memory is used only by the self-check (`GRAPH_PATH=:memory:`), which runs without touching stored data.
+- **What the graph models:** teams, people, agents, outcomes, dependencies, failure modes, decision types, policies and their versions, playbooks, escalation routes, subjects (customers) and each decision. The relationships that matter are ownership (`OWNS_OUTCOME`, `OWNS_AGENT`, `OWNS_DEPENDENCY`), dependency and effect (`DEPENDS_ON`, `AFFECTS`, `MAY_PROPOSE`), governance (`GOVERNS`, `APPROVER`, `EVALUATED_BY`), and response (`TRIGGERS`, `ROUTES_TO`, `RECOVERED_BY`). Postgres keeps the logs and the timers.
+- **Caveats:** Relate is marked Alpha in its package metadata. The API uses a thin adapter in `apps/api/outcomeops/db.py` that gives it the Neo4j driver's session and transaction interface. The adapter is the only code that talks to Relate.
+
 ## How it works
 
 | Part | Holds or does |
@@ -144,6 +156,14 @@ Changing a rule creates a new version. Past decisions keep the version that judg
 Incidents freeze their six answers when they open, so the record shows who was accountable then, even if ownership changes later.
 
 **The demo clock.** `DEMO_CLOCK` in `deploy/docker-compose.yml` is `60`, so one real second counts as one minute in incidents and approval waits. Set it to `1` for real time. Policy windows, such as 30 days, always use real time.
+
+## Where the data lives
+
+- **The graph:** the file `/data/outcomeops.rl` inside the API container, on the Docker volume `outcomeops_graph`. Set by `GRAPH_PATH` in `deploy/docker-compose.yml`.
+- **The logs and timers:** the Postgres volume `outcomeops_postgres`.
+- **In this repo:** nothing. No data is stored in the repository, and `*.rl` files should not be committed.
+
+To inspect the graph file, copy it out of the volume with `docker cp outcomeops-api-1:/data/outcomeops.rl .`. Copy it while the API is idle, or after stopping it.
 
 ## Contributing
 
