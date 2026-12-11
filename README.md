@@ -11,6 +11,10 @@ When Sales, Support, Ops and Engineering each deploy their own agents, things fa
 
 Nothing about your business is built in. Teams, agents, outcomes, decision types and policies all come from one YAML file.
 
+## Use case
+
+Agents from different teams act on the same customers, outcomes and dependencies. The graph answers the questions that cross team lines: who owns an outcome, who must approve a decision, which decisions share a limit, and what a failed dependency touches. The relationships that matter are ownership (`OWNS_OUTCOME`, `OWNS_AGENT`), dependency (`DEPENDS_ON`, `AFFECTS`), governance (`GOVERNS`, `APPROVER`) and response (`TRIGGERS`, `ROUTES_TO`).
+
 ![An incident, with the six answers, recovery, escalation and timeline](docs/images/incident.png)
 
 <details>
@@ -159,11 +163,25 @@ Incidents freeze their six answers when they open, so the record shows who was a
 
 ## Where the data lives
 
-- **The graph:** the file `/data/outcomeops.rl` inside the API container, on the Docker volume `outcomeops_graph`. Set by `GRAPH_PATH` in `deploy/docker-compose.yml`.
+- **The graph, running:** the file `/data/outcomeops.rl` inside the API container, on the Docker volume `outcomeops_graph`. Set by `GRAPH_PATH` in `deploy/docker-compose.yml`.
 - **The logs and timers:** the Postgres volume `outcomeops_postgres`.
-- **In this repo:** nothing. No data is stored in the repository, and `*.rl` files should not be committed.
+- **In this repo:** [`examples/outcomeops-demo.rl`](examples/outcomeops-demo.rl), a sample Relate store. It holds the example org (7 teams, 11 people, 5 agents, 4 outcomes) and the 7 example decisions. Incidents and timers are in Postgres, not in the graph file. It is the only `.rl` file tracked. Any other graph file is ignored.
 
-To inspect the graph file, copy it out of the volume with `docker cp outcomeops-api-1:/data/outcomeops.rl .`. Copy it while the API is idle, or after stopping it.
+**Inspect the sample without Docker.** It is a single Relate file, so you can open it read-only with the Python library:
+
+```sh
+pip install relate-db
+python -c "import relate; c = relate.connect('examples/outcomeops-demo.rl', read_only=True); print(c.execute('MATCH (d:Decision)-[:ON_SUBJECT]->(s) RETURN d.id AS id, s.external_id AS customer, d.status AS status').fetchall())"
+```
+
+**Start from the sample.** After the first `up`, copy it into the running store's volume, then restart the API:
+
+```sh
+docker run --rm -v outcomeops_graph:/data -v "$PWD/examples:/src" alpine cp /src/outcomeops-demo.rl /data/outcomeops.rl
+docker compose -f deploy/docker-compose.yml restart api
+```
+
+To copy the live store out instead, run `docker cp outcomeops-api-1:/data/outcomeops.rl .` while the API is idle.
 
 ## Contributing
 

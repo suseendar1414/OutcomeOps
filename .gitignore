@@ -7,3 +7,4 @@ dist/
 
 # Relate graph files (the store is in a Docker volume; never commit one)
 *.rl
+!examples/outcomeops-demo.rl
